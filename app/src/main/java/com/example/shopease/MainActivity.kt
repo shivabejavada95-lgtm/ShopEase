@@ -22,6 +22,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
@@ -38,11 +39,14 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import com.example.shopease.ui.screens.DashboardScreen
+import com.example.shopease.ui.screens.LoginPage
 import com.example.shopease.ui.theme.ShopEaseTheme
+import com.google.firebase.auth.FirebaseAuth
 import kotlinx.coroutines.delay
 
 private object Routes {
     const val SPLASH = "splash"
+    const val LOGIN = "login"
     const val HOME = "home"
 }
 
@@ -71,6 +75,7 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun ShopEaseApp() {
     val navController = rememberNavController()
+    val auth = remember { FirebaseAuth.getInstance() }
 
     NavHost(
         navController = navController,
@@ -81,17 +86,37 @@ fun ShopEaseApp() {
             LaunchedEffect(Unit) {
                 delay(2500L)
 
-                navController.navigate(Routes.HOME) {
-                    // Prevent returning to splash with the Back button.
+                // Check whether Firebase has an existing signed-in user.
+                val destination = if (auth.currentUser != null) {
+                    Routes.HOME
+                } else {
+                    Routes.LOGIN
+                }
+
+                navController.navigate(destination) {
+                    // Remove splash from navigation history.
                     popUpTo(Routes.SPLASH) {
                         inclusive = true
                     }
-
                     launchSingleTop = true
                 }
             }
 
             ShopEaseSplashScreen()
+        }
+
+        composable(route = Routes.LOGIN) {
+            LoginPage(
+                onLoginSuccess = {
+                    navController.navigate(Routes.HOME) {
+                        // Back should not return to login after signing in.
+                        popUpTo(Routes.LOGIN) {
+                            inclusive = true
+                        }
+                        launchSingleTop = true
+                    }
+                }
+            )
         }
 
         composable(route = Routes.HOME) {
