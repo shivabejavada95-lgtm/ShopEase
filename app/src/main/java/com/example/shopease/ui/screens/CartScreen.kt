@@ -16,7 +16,6 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.shopease.ui.theme.ShopEaseTheme
-import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.MetadataChanges
@@ -35,77 +34,68 @@ private data class CartItem(
     val available: Boolean = true
 )
 
-// Format prices in British currency
+// Convert pence into British currency
 private fun cartPrice(pricePence: Long): String {
     return NumberFormat.getCurrencyInstance(Locale.UK)
         .format(BigDecimal.valueOf(pricePence, 2))
 }
 
+// Main cart screen
+// The authenticated user ID is received from MainActivity
 @Composable
 fun CartScreen(
+    userId: String,
     onBackClick: () -> Unit,
     onCheckoutClick: () -> Unit
 ) {
-
-    val auth = remember {
-        FirebaseAuth.getInstance()
-    }
-
-    var userId by remember {
-        mutableStateOf(auth.currentUser?.uid)
-    }
-
-    // Monitor authentication changes
-    DisposableEffect(auth) {
-
-        val listener = FirebaseAuth.AuthStateListener {
-            userId = it.currentUser?.uid
-        }
-
-        auth.addAuthStateListener(listener)
-
-        onDispose {
-            auth.removeAuthStateListener(listener)
-        }
-    }
-
-    val currentUserId = userId
-
-    if (currentUserId == null) {
-
+    if (userId.isBlank()) {
         Box(
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier
+                .fillMaxSize()
+                .safeDrawingPadding(),
             contentAlignment = Alignment.Center
         ) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(16.dp)
+            ) {
+                Text(
+                    text = "Please sign in to view your cart.",
+                    fontSize = 16.sp
+                )
 
-            Text("Please sign in to view your cart.")
+                Button(
+                    onClick = onBackClick
+                ) {
+                    Text("Go Back")
+                }
+            }
         }
 
         return
     }
 
-    key(currentUserId) {
-
+    key(userId) {
         FirestoreCartScreen(
-            userId = currentUserId,
+            userId = userId,
             onBackClick = onBackClick,
             onCheckoutClick = onCheckoutClick
         )
     }
 }
 
+// Firebase Firestore cart functionality
 @Composable
 private fun FirestoreCartScreen(
     userId: String,
     onBackClick: () -> Unit,
     onCheckoutClick: () -> Unit
 ) {
-
     val db = remember {
         FirebaseFirestore.getInstance()
     }
 
-    // Current user's shopping cart
+    // Separate shopping cart for each user
     val cartRef = remember(userId) {
         db.collection("users")
             .document(userId)
@@ -117,10 +107,12 @@ private fun FirestoreCartScreen(
         db.collection("products")
     }
 
+    // Store product information
     var products by remember {
         mutableStateOf<Map<String, CartItem>>(emptyMap())
     }
 
+    // Store cart quantities
     var cartQuantities by remember {
         mutableStateOf<Map<String, Long>>(emptyMap())
     }
@@ -157,112 +149,103 @@ private fun FirestoreCartScreen(
         mutableStateOf(0)
     }
 
-    // Retrieve products and cart items from Firestore
+    // Retrieve products and cart items in real time
     DisposableEffect(userId, retryCount) {
 
         productsLoading = true
         cartLoading = true
         errorMessage = null
+        productsCached = true
+        cartCached = true
 
-        val productListener =
-            productsRef.addSnapshotListener(
-                MetadataChanges.INCLUDE
-            ) { snapshot, error ->
+        // Listen for product changes
+        val productListener = productsRef.addSnapshotListener(
+            MetadataChanges.INCLUDE
+        ) { snapshot, error ->
 
-                productsLoading = false
+            productsLoading = false
 
-                if (error != null) {
-                    errorMessage = "Unable to load products."
-                    return@addSnapshotListener
-                }
-
-                productsCached =
-                    snapshot?.metadata?.isFromCache ?: true
-
-                products = snapshot?.documents
-                    ?.mapNotNull { document ->
-
-                        val name = document.get("name")
-                                as? String ?: return@mapNotNull null
-
-                        val price = document.get("pricePence")
-                                as? Long ?: return@mapNotNull null
-
-                        if (
-                            name.isBlank() ||
-                            price !in 0L..100_000_000L
-                        ) {
-                            return@mapNotNull null
-                        }
-
-                        document.id to CartItem(
-                            id = document.id,
-                            name = name,
-                            category = document.get("category")
-                                    as? String ?: "",
-                            pricePence = price,
-                            label = document.get("label")
-                                    as? String ?: name.take(2)
-                        )
-                    }
-                    ?.toMap()
-                    ?: emptyMap()
+            if (error != null || snapshot == null) {
+                errorMessage = "Unable to load products."
+                return@addSnapshotListener
             }
 
-        val cartListener =
-            cartRef.addSnapshotListener(
-                MetadataChanges.INCLUDE
-            ) { snapshot, error ->
+            productsCached = snapshot.metadata.isFromCache
 
-                cartLoading = false
+            products = snapshot.documents.mapNotNull { document ->
 
-                if (error != null) {
-                    errorMessage = "Unable to load your cart."
-                    return@addSnapshotListener
+                val name = document.get("name") as? String
+                    ?: return@mapNotNull null
+
+                val price = document.get("pricePence") as? Long
+                    ?: return@mapNotNull null
+
+                if (name.isBlank() || price !in 0L..100_000_000L) {
+                    return@mapNotNull null
                 }
 
-                pendingChanges =
-                    snapshot?.metadata?.hasPendingWrites() == true
+                document.id to CartItem(
+                    id = document.id,
+                    name = name,
+                    category = document.get("category") as? String ?: "",
+                    pricePence = price,
+                    label = document.get("label") as? String
+                        ?: name.take(2).uppercase(),
+                    available = document.get("available") as? Boolean
+                        ?: true
+                )
+            }.toMap()
+        }
 
-                cartCached =
-                    snapshot?.metadata?.isFromCache ?: true
+        // Listen for changes in the current user's cart
+        val cartListener = cartRef.addSnapshotListener(
+            MetadataChanges.INCLUDE
+        ) { snapshot, error ->
 
-                cartQuantities = snapshot?.documents
-                    ?.mapNotNull { document ->
+            cartLoading = false
 
-                        val quantity = document.get("quantity")
-                                as? Long ?: return@mapNotNull null
-
-                        if (quantity in 1L..99L) {
-                            document.id to quantity
-                        } else {
-                            null
-                        }
-                    }
-                    ?.toMap()
-                    ?: emptyMap()
+            if (error != null || snapshot == null) {
+                errorMessage = "Unable to load your cart."
+                return@addSnapshotListener
             }
 
-        // Remove listeners when leaving the screen
+            pendingChanges = snapshot.metadata.hasPendingWrites()
+            cartCached = snapshot.metadata.isFromCache
+
+            cartQuantities = snapshot.documents.mapNotNull { document ->
+
+                val quantity = document.get("quantity") as? Long
+                    ?: return@mapNotNull null
+
+                if (quantity in 1L..99L) {
+                    document.id to quantity
+                } else {
+                    null
+                }
+            }.toMap()
+        }
+
+        // Remove Firebase listeners when leaving the screen
         onDispose {
             productListener.remove()
             cartListener.remove()
         }
     }
 
-    // Combine product information with saved cart quantities
+    // Combine product details with shopping cart quantities
     val cartItems = cartQuantities.map { (productId, quantity) ->
 
         val product = products[productId]
 
-        product?.copy(quantity = quantity)
-            ?: CartItem(
-                id = productId,
-                name = "Unavailable product",
-                quantity = quantity,
-                available = false,
-                label = "?"
-            )
+        product?.copy(
+            quantity = quantity
+        ) ?: CartItem(
+            id = productId,
+            name = "Unavailable product",
+            quantity = quantity,
+            available = false,
+            label = "?"
+        )
     }.sortedBy { it.name }
 
     // Increase product quantity
@@ -316,6 +299,7 @@ private fun FirestoreCartScreen(
         }
     }
 
+    // Display shopping cart UI
     CartContent(
         cartItems = cartItems,
         isLoading = productsLoading || cartLoading,
@@ -346,7 +330,10 @@ private fun FirestoreCartScreen(
                 operationError = null
             },
             title = {
-                Text("Cart update failed")
+                Text(
+                    text = "Cart update failed",
+                    fontWeight = FontWeight.Bold
+                )
             },
             text = {
                 Text(message)
@@ -364,6 +351,7 @@ private fun FirestoreCartScreen(
     }
 }
 
+// Shopping cart user interface
 @Composable
 private fun CartContent(
     cartItems: List<CartItem>,
@@ -378,7 +366,6 @@ private fun CartContent(
     onRemove: (String) -> Unit,
     onRetry: () -> Unit
 ) {
-
     var productToRemove by remember {
         mutableStateOf<CartItem?>(null)
     }
@@ -393,6 +380,7 @@ private fun CartContent(
         it.pricePence * it.quantity
     }
 
+    // Check whether all products are available
     val allAvailable = cartItems.all {
         it.available
     }
@@ -403,7 +391,6 @@ private fun CartContent(
             .background(Color(0xFF172554))
             .safeDrawingPadding()
     ) {
-
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -418,40 +405,39 @@ private fun CartContent(
 
             when {
 
+                // Loading state
                 isLoading -> {
-
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
                             .weight(1f),
                         contentAlignment = Alignment.Center
                     ) {
-
                         CircularProgressIndicator(
                             color = Color(0xFF7C3AED)
                         )
                     }
                 }
 
+                // Error state
                 errorMessage != null -> {
-
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .weight(1f)
                             .padding(24.dp),
-                        horizontalAlignment =
-                            Alignment.CenterHorizontally,
+                        horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.Center
                     ) {
-
                         Text(
                             text = errorMessage,
                             color = Color(0xFFDC2626),
                             fontSize = 16.sp
                         )
 
-                        Spacer(modifier = Modifier.height(16.dp))
+                        Spacer(
+                            modifier = Modifier.height(16.dp)
+                        )
 
                         Button(
                             onClick = onRetry,
@@ -464,14 +450,15 @@ private fun CartContent(
                     }
                 }
 
+                // Empty shopping cart
                 cartItems.isEmpty() -> {
-
                     EmptyCartContent(
                         onShopClick = onBackClick,
                         modifier = Modifier.weight(1f)
                     )
                 }
 
+                // Display cart products
                 else -> {
 
                     LazyColumn(
@@ -479,12 +466,10 @@ private fun CartContent(
                             .fillMaxWidth()
                             .weight(1f),
                         contentPadding = PaddingValues(20.dp),
-                        verticalArrangement =
-                            Arrangement.spacedBy(16.dp)
+                        verticalArrangement = Arrangement.spacedBy(16.dp)
                     ) {
 
                         item {
-
                             Text(
                                 text = "Your items",
                                 fontSize = 21.sp,
@@ -504,7 +489,6 @@ private fun CartContent(
                                     onIncrease(item.id)
                                 },
                                 onDecrease = {
-
                                     if (item.quantity == 1L) {
                                         productToRemove = item
                                     } else {
@@ -517,8 +501,8 @@ private fun CartContent(
                             )
                         }
 
+                        // Shopping order summary
                         item {
-
                             if (allAvailable) {
 
                                 OrderSummaryCard(
@@ -531,11 +515,13 @@ private fun CartContent(
                                 Text(
                                     text = "Remove unavailable products " +
                                             "before checkout.",
-                                    color = Color(0xFFDC2626)
+                                    color = Color(0xFFDC2626),
+                                    fontWeight = FontWeight.Medium
                                 )
                             }
                         }
 
+                        // Firebase synchronisation status
                         if (pendingChanges) {
 
                             item {
@@ -567,21 +553,16 @@ private fun CartContent(
                             topEnd = 24.dp
                         )
                     ) {
-
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(20.dp)
                         ) {
-
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement =
-                                    Arrangement.SpaceBetween,
-                                verticalAlignment =
-                                    Alignment.CenterVertically
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-
                                 Text(
                                     text = "Total",
                                     fontSize = 18.sp,
@@ -601,13 +582,16 @@ private fun CartContent(
                                 )
                             }
 
-                            Spacer(modifier = Modifier.height(16.dp))
+                            Spacer(
+                                modifier = Modifier.height(16.dp)
+                            )
 
                             Button(
                                 onClick = onCheckoutClick,
                                 enabled = allAvailable &&
                                         !pendingChanges &&
-                                        !isOffline,
+                                        !isOffline &&
+                                        cartItems.isNotEmpty(),
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .height(56.dp),
@@ -617,7 +601,6 @@ private fun CartContent(
                                     contentColor = Color.White
                                 )
                             ) {
-
                                 Text(
                                     text = "Proceed to Checkout",
                                     fontSize = 17.sp,
@@ -631,7 +614,7 @@ private fun CartContent(
         }
     }
 
-    // Confirm before removing a product
+    // Confirmation dialog before removing a product
     productToRemove?.let { product ->
 
         AlertDialog(
@@ -651,14 +634,12 @@ private fun CartContent(
                 )
             },
             confirmButton = {
-
                 TextButton(
                     onClick = {
                         onRemove(product.id)
                         productToRemove = null
                     }
                 ) {
-
                     Text(
                         text = "Remove",
                         color = Color(0xFFDC2626)
@@ -666,7 +647,6 @@ private fun CartContent(
                 }
             },
             dismissButton = {
-
                 TextButton(
                     onClick = {
                         productToRemove = null
@@ -679,12 +659,12 @@ private fun CartContent(
     }
 }
 
+// Shopping cart header
 @Composable
 private fun CartHeader(
     totalItems: Long,
     onBackClick: () -> Unit
 ) {
-
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -702,14 +682,16 @@ private fun CartHeader(
                     bottomEnd = 28.dp
                 )
             )
-            .padding(horizontal = 20.dp, vertical = 20.dp)
+            .padding(
+                horizontal = 20.dp,
+                vertical = 20.dp
+            )
     ) {
 
         TextButton(
             onClick = onBackClick,
             contentPadding = PaddingValues(0.dp)
         ) {
-
             Text(
                 text = "← Continue shopping",
                 color = Color.White,
@@ -718,7 +700,9 @@ private fun CartHeader(
             )
         }
 
-        Spacer(modifier = Modifier.height(12.dp))
+        Spacer(
+            modifier = Modifier.height(12.dp)
+        )
 
         Text(
             text = "My Cart",
@@ -727,16 +711,23 @@ private fun CartHeader(
             color = Color.White
         )
 
-        Spacer(modifier = Modifier.height(8.dp))
+        Spacer(
+            modifier = Modifier.height(8.dp)
+        )
 
         Text(
-            text = "$totalItems items in your shopping cart",
+            text = if (totalItems == 1L) {
+                "1 item in your shopping cart"
+            } else {
+                "$totalItems items in your shopping cart"
+            },
             fontSize = 15.sp,
             color = Color.White.copy(alpha = 0.9f)
         )
     }
 }
 
+// Individual shopping cart product card
 @Composable
 private fun CartProductCard(
     item: CartItem,
@@ -744,7 +735,6 @@ private fun CartProductCard(
     onDecrease: () -> Unit,
     onRemove: () -> Unit
 ) {
-
     val backgroundColor = when (item.category) {
         "Electronics" -> Color(0xFFEDE9FE)
         "Fashion" -> Color(0xFFFCE7F3)
@@ -764,13 +754,13 @@ private fun CartProductCard(
             defaultElevation = 3.dp
         )
     ) {
-
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(16.dp)
         ) {
 
+            // Product details
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -786,7 +776,6 @@ private fun CartProductCard(
                         ),
                     contentAlignment = Alignment.Center
                 ) {
-
                     Text(
                         text = item.label.take(3),
                         fontSize = 22.sp,
@@ -798,14 +787,15 @@ private fun CartProductCard(
                 Column(
                     modifier = Modifier.weight(1f)
                 ) {
-
                     Text(
                         text = item.category,
                         fontSize = 12.sp,
                         color = Color(0xFF6B7280)
                     )
 
-                    Spacer(modifier = Modifier.height(4.dp))
+                    Spacer(
+                        modifier = Modifier.height(4.dp)
+                    )
 
                     Text(
                         text = item.name,
@@ -814,7 +804,9 @@ private fun CartProductCard(
                         color = Color(0xFF172554)
                     )
 
-                    Spacer(modifier = Modifier.height(6.dp))
+                    Spacer(
+                        modifier = Modifier.height(6.dp)
+                    )
 
                     if (item.available) {
 
@@ -824,12 +816,24 @@ private fun CartProductCard(
                             color = Color(0xFF7C3AED),
                             fontWeight = FontWeight.SemiBold
                         )
+
+                    } else {
+
+                        Text(
+                            text = "Currently unavailable",
+                            fontSize = 14.sp,
+                            color = Color(0xFFDC2626),
+                            fontWeight = FontWeight.SemiBold
+                        )
                     }
                 }
             }
 
-            Spacer(modifier = Modifier.height(14.dp))
+            Spacer(
+                modifier = Modifier.height(14.dp)
+            )
 
+            // Quantity controls
             if (item.available) {
 
                 Row(
@@ -837,13 +841,12 @@ private fun CartProductCard(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement =
-                            Arrangement.spacedBy(10.dp)
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
 
+                        // Decrease quantity
                         FilledTonalButton(
                             onClick = onDecrease,
                             modifier = Modifier.size(44.dp),
@@ -854,7 +857,6 @@ private fun CartProductCard(
                                 contentColor = Color(0xFF7C3AED)
                             )
                         ) {
-
                             Text(
                                 text = "−",
                                 fontSize = 22.sp,
@@ -862,6 +864,7 @@ private fun CartProductCard(
                             )
                         }
 
+                        // Current quantity
                         Text(
                             text = item.quantity.toString(),
                             fontSize = 18.sp,
@@ -869,6 +872,7 @@ private fun CartProductCard(
                             color = Color(0xFF172554)
                         )
 
+                        // Increase quantity
                         Button(
                             onClick = onIncrease,
                             enabled = item.quantity < 99L,
@@ -876,10 +880,10 @@ private fun CartProductCard(
                             contentPadding = PaddingValues(0.dp),
                             shape = RoundedCornerShape(12.dp),
                             colors = ButtonDefaults.buttonColors(
-                                containerColor = Color(0xFF7C3AED)
+                                containerColor = Color(0xFF7C3AED),
+                                contentColor = Color.White
                             )
                         ) {
-
                             Text(
                                 text = "+",
                                 fontSize = 22.sp,
@@ -888,6 +892,7 @@ private fun CartProductCard(
                         }
                     }
 
+                    // Total product price
                     Text(
                         text = cartPrice(
                             item.pricePence * item.quantity
@@ -899,11 +904,11 @@ private fun CartProductCard(
                 }
             }
 
+            // Remove product button
             TextButton(
                 onClick = onRemove,
                 contentPadding = PaddingValues(0.dp)
             ) {
-
                 Text(
                     text = "Remove item",
                     color = Color(0xFFDC2626),
@@ -914,12 +919,12 @@ private fun CartProductCard(
     }
 }
 
+// Order summary card
 @Composable
 private fun OrderSummaryCard(
     subtotal: Long,
     totalItems: Long
 ) {
-
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(20.dp),
@@ -927,7 +932,6 @@ private fun OrderSummaryCard(
             containerColor = Color(0xFFEDE9FE)
         )
     ) {
-
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -942,13 +946,17 @@ private fun OrderSummaryCard(
                 color = Color(0xFF4C1D95)
             )
 
+            // Subtotal
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-
                 Text(
-                    text = "Subtotal ($totalItems items)",
+                    text = if (totalItems == 1L) {
+                        "Subtotal (1 item)"
+                    } else {
+                        "Subtotal ($totalItems items)"
+                    },
                     color = Color(0xFF5B5270)
                 )
 
@@ -959,11 +967,11 @@ private fun OrderSummaryCard(
                 )
             }
 
+            // Delivery charges
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-
                 Text(
                     text = "Delivery",
                     color = Color(0xFF5B5270)
@@ -980,11 +988,11 @@ private fun OrderSummaryCard(
                 color = Color(0xFFD8B4FE)
             )
 
+            // Final amount
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-
                 Text(
                     text = "Total amount",
                     fontSize = 17.sp,
@@ -1003,12 +1011,12 @@ private fun OrderSummaryCard(
     }
 }
 
+// Empty shopping cart screen
 @Composable
 private fun EmptyCartContent(
     onShopClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-
     Column(
         modifier = modifier
             .fillMaxWidth()
@@ -1026,14 +1034,15 @@ private fun EmptyCartContent(
                 ),
             contentAlignment = Alignment.Center
         ) {
-
             Text(
                 text = "🛒",
                 fontSize = 48.sp
             )
         }
 
-        Spacer(modifier = Modifier.height(24.dp))
+        Spacer(
+            modifier = Modifier.height(24.dp)
+        )
 
         Text(
             text = "Your cart is empty",
@@ -1042,7 +1051,9 @@ private fun EmptyCartContent(
             color = Color(0xFF172554)
         )
 
-        Spacer(modifier = Modifier.height(10.dp))
+        Spacer(
+            modifier = Modifier.height(10.dp)
+        )
 
         Text(
             text = "Discover products and add your favourites.",
@@ -1050,16 +1061,18 @@ private fun EmptyCartContent(
             color = Color(0xFF6B7280)
         )
 
-        Spacer(modifier = Modifier.height(24.dp))
+        Spacer(
+            modifier = Modifier.height(24.dp)
+        )
 
         Button(
             onClick = onShopClick,
             shape = RoundedCornerShape(16.dp),
             colors = ButtonDefaults.buttonColors(
-                containerColor = Color(0xFF7C3AED)
+                containerColor = Color(0xFF7C3AED),
+                contentColor = Color.White
             )
         ) {
-
             Text(
                 text = "Start Shopping",
                 modifier = Modifier.padding(8.dp),
@@ -1069,16 +1082,15 @@ private fun EmptyCartContent(
     }
 }
 
-// Jetpack Compose Preview
+// Jetpack Compose Preview with products
 @Preview(
+    name = "Shopping Cart",
     showBackground = true,
     showSystemUi = true
 )
 @Composable
 private fun CartScreenPreview() {
-
     ShopEaseTheme {
-
         CartContent(
             cartItems = listOf(
                 CartItem(
@@ -1106,6 +1118,31 @@ private fun CartScreenPreview() {
                     label = "CM"
                 )
             ),
+            isLoading = false,
+            errorMessage = null,
+            pendingChanges = false,
+            isOffline = false,
+            onBackClick = {},
+            onCheckoutClick = {},
+            onIncrease = {},
+            onDecrease = {},
+            onRemove = {},
+            onRetry = {}
+        )
+    }
+}
+
+// Jetpack Compose Preview for empty cart
+@Preview(
+    name = "Empty Shopping Cart",
+    showBackground = true,
+    showSystemUi = true
+)
+@Composable
+private fun EmptyCartScreenPreview() {
+    ShopEaseTheme {
+        CartContent(
+            cartItems = emptyList(),
             isLoading = false,
             errorMessage = null,
             pendingChanges = false,

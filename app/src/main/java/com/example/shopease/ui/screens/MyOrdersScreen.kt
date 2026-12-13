@@ -18,7 +18,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.shopease.ui.theme.ShopEaseTheme
 import com.google.firebase.Timestamp
-import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.Query
 import java.math.BigDecimal
@@ -51,9 +50,8 @@ private data class ShopOrder(
     val items: List<OrderedProduct> = emptyList()
 )
 
-// Convert prices into British currency
+// Convert pence into British currency
 private fun orderPrice(pricePence: Long): String {
-
     return NumberFormat.getCurrencyInstance(Locale.UK)
         .format(BigDecimal.valueOf(pricePence, 2))
 }
@@ -73,80 +71,70 @@ private fun formatOrderDate(timestamp: Timestamp?): String {
     return formatter.format(timestamp.toDate())
 }
 
+// Main orders screen
+// Authenticated user ID is received from MainActivity
 @Composable
 fun MyOrdersScreen(
+    userId: String,
     onBackClick: () -> Unit,
     onContinueShopping: () -> Unit
 ) {
-
-    val auth = remember {
-        FirebaseAuth.getInstance()
-    }
-
-    var userId by remember {
-        mutableStateOf(auth.currentUser?.uid)
-    }
-
-    // Monitor the currently logged-in user
-    DisposableEffect(auth) {
-
-        val listener = FirebaseAuth.AuthStateListener {
-            userId = it.currentUser?.uid
-        }
-
-        auth.addAuthStateListener(listener)
-
-        onDispose {
-            auth.removeAuthStateListener(listener)
-        }
-    }
-
-    val currentUserId = userId
-
-    if (currentUserId == null) {
+    if (userId.isBlank() || userId.contains("/")) {
 
         Box(
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier
+                .fillMaxSize()
+                .safeDrawingPadding(),
             contentAlignment = Alignment.Center
         ) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(16.dp)
+            ) {
+                Text(
+                    text = "Please sign in to view your orders.",
+                    fontSize = 16.sp
+                )
 
-            Text(
-                text = "Please sign in to view your orders."
-            )
+                Button(
+                    onClick = onBackClick
+                ) {
+                    Text("Go Back")
+                }
+            }
         }
 
         return
     }
 
-    key(currentUserId) {
-
+    key(userId) {
         FirestoreOrdersScreen(
-            userId = currentUserId,
+            userId = userId,
             onBackClick = onBackClick,
             onContinueShopping = onContinueShopping
         )
     }
 }
 
+// Firebase Firestore order functionality
 @Composable
 private fun FirestoreOrdersScreen(
     userId: String,
     onBackClick: () -> Unit,
     onContinueShopping: () -> Unit
 ) {
-
     val db = remember {
         FirebaseFirestore.getInstance()
     }
 
-    // Retrieve orders belonging to the logged-in user
+    // Reference to the current user's orders
     val ordersRef = remember(userId) {
-
         db.collection("users")
             .document(userId)
             .collection("orders")
     }
 
+    // Store retrieved orders
     var orders by remember {
         mutableStateOf<List<ShopOrder>>(emptyList())
     }
@@ -163,7 +151,7 @@ private fun FirestoreOrdersScreen(
         mutableStateOf(0)
     }
 
-    // Fetch orders in real time
+    // Retrieve orders from Firestore in real time
     DisposableEffect(userId, retryCount) {
 
         isLoading = true
@@ -178,97 +166,102 @@ private fun FirestoreOrdersScreen(
 
                 isLoading = false
 
-                if (error != null) {
+                if (error != null || snapshot == null) {
 
                     errorMessage =
-                        "Unable to retrieve your orders. " +
+                        "Unable to load your orders. " +
                                 "Please check your connection."
 
                     return@addSnapshotListener
                 }
 
-                orders = snapshot?.documents
-                    ?.map { document ->
+                errorMessage = null
 
-                        // Retrieve products saved inside each order
-                        val rawItems = document.get("items")
-                                as? List<*>
-                            ?: emptyList<Any>()
+                orders = snapshot.documents.map { document ->
 
-                        val orderedProducts = rawItems.mapNotNull { item ->
+                    // Retrieve purchased products
+                    val rawItems = document.get("items") as? List<*>
 
-                            val product = item as? Map<*, *>
-                                ?: return@mapNotNull null
+                    val orderedProducts = rawItems?.mapNotNull { item ->
 
-                            OrderedProduct(
-                                productId =
-                                    product["productId"] as? String ?: "",
+                        val itemMap = item as? Map<*, *>
+                            ?: return@mapNotNull null
 
-                                name =
-                                    product["name"] as? String
-                                        ?: "Product",
+                        val pricePence =
+                            (itemMap["pricePence"] as? Number)
+                                ?.toLong() ?: 0L
 
-                                pricePence =
-                                    (product["pricePence"] as? Number)
-                                        ?.toLong() ?: 0L,
+                        val quantity =
+                            (itemMap["quantity"] as? Number)
+                                ?.toLong() ?: 0L
 
-                                quantity =
-                                    (product["quantity"] as? Number)
-                                        ?.toLong() ?: 0L,
+                        OrderedProduct(
+                            productId = itemMap["productId"] as? String
+                                ?: "",
 
-                                subtotalPence =
-                                    (product["subtotalPence"] as? Number)
-                                        ?.toLong() ?: 0L
-                            )
-                        }
+                            name = itemMap["name"] as? String
+                                ?: "Unknown product",
 
-                        ShopOrder(
-                            orderId = document.id,
+                            pricePence = pricePence,
 
-                            fullName = document.get("fullName")
-                                    as? String ?: "",
+                            quantity = quantity,
 
-                            phone = document.get("phone")
-                                    as? String ?: "",
-
-                            address = document.get("address")
-                                    as? String ?: "",
-
-                            city = document.get("city")
-                                    as? String ?: "",
-
-                            postcode = document.get("postcode")
-                                    as? String ?: "",
-
-                            paymentMethod = document.get("paymentMethod")
-                                    as? String ?: "Unavailable",
-
-                            status = document.get("status")
-                                    as? String ?: "Status unavailable",
-
-                            totalPence =
-                                (document.get("totalPence") as? Number)
-                                    ?.toLong() ?: 0L,
-
-                            deliveryFeePence =
-                                (document.get("deliveryFeePence") as? Number)
-                                    ?.toLong() ?: 0L,
-
-                            createdAt = document.get("createdAt")
-                                    as? Timestamp,
-
-                            items = orderedProducts
+                            subtotalPence =
+                                (itemMap["subtotalPence"] as? Number)
+                                    ?.toLong()
+                                    ?: (pricePence * quantity)
                         )
-                    }
-                    ?: emptyList()
+
+                    } ?: emptyList()
+
+                    // Retrieve complete order details
+                    ShopOrder(
+                        orderId = document.id,
+
+                        fullName = document.get("fullName")
+                                as? String ?: "",
+
+                        phone = document.get("phone")
+                                as? String ?: "",
+
+                        address = document.get("address")
+                                as? String ?: "",
+
+                        city = document.get("city")
+                                as? String ?: "",
+
+                        postcode = document.get("postcode")
+                                as? String ?: "",
+
+                        paymentMethod = document.get("paymentMethod")
+                                as? String ?: "Cash on Delivery",
+
+                        status = document.get("status")
+                                as? String ?: "Order Placed",
+
+                        totalPence =
+                            (document.get("totalPence") as? Number)
+                                ?.toLong() ?: 0L,
+
+                        deliveryFeePence =
+                            (document.get("deliveryFeePence") as? Number)
+                                ?.toLong() ?: 0L,
+
+                        createdAt = document.get("createdAt")
+                                as? Timestamp,
+
+                        items = orderedProducts
+                    )
+                }
             }
 
-        // Remove listener when leaving this screen
+        // Remove listener when leaving the screen
         onDispose {
             listener.remove()
         }
     }
 
+    // Display orders user interface
     MyOrdersContent(
         orders = orders,
         isLoading = isLoading,
@@ -281,6 +274,7 @@ private fun FirestoreOrdersScreen(
     )
 }
 
+// My Orders user interface
 @Composable
 private fun MyOrdersContent(
     orders: List<ShopOrder>,
@@ -290,21 +284,19 @@ private fun MyOrdersContent(
     onContinueShopping: () -> Unit,
     onRetry: () -> Unit
 ) {
-
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(Color(0xFF172554))
             .safeDrawingPadding()
     ) {
-
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .background(Color(0xFFF8F7FC))
         ) {
 
-            // Orders screen header
+            // Orders header
             MyOrdersHeader(
                 totalOrders = orders.size,
                 onBackClick = onBackClick
@@ -312,34 +304,30 @@ private fun MyOrdersContent(
 
             when {
 
+                // Loading state
                 isLoading -> {
-
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
                             .weight(1f),
                         contentAlignment = Alignment.Center
                     ) {
-
                         CircularProgressIndicator(
-                            color = Color(0xFF7C3AED),
-                            strokeWidth = 3.dp
+                            color = Color(0xFF7C3AED)
                         )
                     }
                 }
 
+                // Error state
                 errorMessage != null -> {
-
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .weight(1f)
                             .padding(24.dp),
-                        horizontalAlignment =
-                            Alignment.CenterHorizontally,
+                        horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.Center
                     ) {
-
                         Text(
                             text = errorMessage,
                             fontSize = 16.sp,
@@ -347,43 +335,39 @@ private fun MyOrdersContent(
                         )
 
                         Spacer(
-                            modifier = Modifier.height(18.dp)
+                            modifier = Modifier.height(16.dp)
                         )
 
                         Button(
                             onClick = onRetry,
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = Color(0xFF7C3AED)
-                            ),
-                            shape = RoundedCornerShape(14.dp)
+                            )
                         ) {
-
                             Text("Try again")
                         }
                     }
                 }
 
+                // Empty orders state
                 orders.isEmpty() -> {
-
                     EmptyOrdersContent(
                         onContinueShopping = onContinueShopping,
                         modifier = Modifier.weight(1f)
                     )
                 }
 
+                // Display order history
                 else -> {
-
                     LazyColumn(
                         modifier = Modifier
                             .fillMaxWidth()
                             .weight(1f),
                         contentPadding = PaddingValues(20.dp),
-                        verticalArrangement =
-                            Arrangement.spacedBy(18.dp)
+                        verticalArrangement = Arrangement.spacedBy(18.dp)
                     ) {
 
                         item {
-
                             Text(
                                 text = "Order History",
                                 fontSize = 22.sp,
@@ -392,10 +376,10 @@ private fun MyOrdersContent(
                             )
                         }
 
-                        // Display actual Firestore orders
+                        // Display individual orders
                         items(
                             items = orders,
-                            key = { order -> order.orderId }
+                            key = { it.orderId }
                         ) { order ->
 
                             OrderCard(
@@ -403,8 +387,8 @@ private fun MyOrdersContent(
                             )
                         }
 
+                        // Continue shopping button
                         item {
-
                             Button(
                                 onClick = onContinueShopping,
                                 modifier = Modifier
@@ -412,19 +396,21 @@ private fun MyOrdersContent(
                                     .height(56.dp),
                                 shape = RoundedCornerShape(16.dp),
                                 colors = ButtonDefaults.buttonColors(
-                                    containerColor = Color(0xFF7C3AED)
+                                    containerColor = Color(0xFF7C3AED),
+                                    contentColor = Color.White
                                 )
                             ) {
-
                                 Text(
                                     text = "Continue Shopping",
-                                    fontSize = 16.sp,
+                                    fontSize = 17.sp,
                                     fontWeight = FontWeight.Bold
                                 )
                             }
+                        }
 
+                        item {
                             Spacer(
-                                modifier = Modifier.height(12.dp)
+                                modifier = Modifier.height(8.dp)
                             )
                         }
                     }
@@ -434,12 +420,12 @@ private fun MyOrdersContent(
     }
 }
 
+// My Orders header
 @Composable
 private fun MyOrdersHeader(
     totalOrders: Int,
     onBackClick: () -> Unit
 ) {
-
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -457,14 +443,17 @@ private fun MyOrdersHeader(
                     bottomEnd = 28.dp
                 )
             )
-            .padding(horizontal = 20.dp, vertical = 20.dp)
+            .padding(
+                horizontal = 20.dp,
+                vertical = 18.dp
+            )
     ) {
 
+        // Back navigation
         TextButton(
             onClick = onBackClick,
             contentPadding = PaddingValues(0.dp)
         ) {
-
             Text(
                 text = "← Back to Home",
                 fontSize = 15.sp,
@@ -474,7 +463,7 @@ private fun MyOrdersHeader(
         }
 
         Spacer(
-            modifier = Modifier.height(10.dp)
+            modifier = Modifier.height(8.dp)
         )
 
         Text(
@@ -495,37 +484,42 @@ private fun MyOrdersHeader(
         )
 
         Spacer(
-            modifier = Modifier.height(18.dp)
+            modifier = Modifier.height(16.dp)
         )
 
+        // Display number of orders
         Surface(
-            color = Color.White.copy(alpha = 0.18f),
+            color = Color.White.copy(alpha = 0.20f),
             shape = RoundedCornerShape(14.dp)
         ) {
-
             Text(
-                text = "$totalOrders total orders",
+                text = if (totalOrders == 1) {
+                    "1 total order"
+                } else {
+                    "$totalOrders total orders"
+                },
                 modifier = Modifier.padding(
-                    horizontal = 18.dp,
-                    vertical = 10.dp
+                    horizontal = 16.dp,
+                    vertical = 9.dp
                 ),
-                color = Color.White,
-                fontSize = 15.sp,
-                fontWeight = FontWeight.SemiBold
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = Color.White
             )
         }
     }
 }
 
+// Individual order card
 @Composable
 private fun OrderCard(
     order: ShopOrder
 ) {
-
     var expanded by rememberSaveable(order.orderId) {
         mutableStateOf(false)
     }
 
+    // Calculate total product quantity
     val totalQuantity = order.items.sumOf {
         it.quantity
     }
@@ -540,25 +534,23 @@ private fun OrderCard(
             defaultElevation = 3.dp
         )
     ) {
-
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(18.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+            verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
 
-            // Order ID and date
+            // Order ID, date and status
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
 
                 Column(
                     modifier = Modifier.weight(1f)
                 ) {
-
                     Text(
                         text = "Order #${order.orderId.take(8).uppercase()}",
                         fontSize = 17.sp,
@@ -586,22 +578,26 @@ private fun OrderCard(
                 color = Color(0xFFE5E7EB)
             )
 
-            // Product information
-            order.items.take(
-                if (expanded) order.items.size else 2
-            ).forEach { product ->
+            // Display purchased products
+            val visibleProducts = if (expanded) {
+                order.items
+            } else {
+                order.items.take(2)
+            }
+
+            visibleProducts.forEach { product ->
 
                 OrderedProductRow(
                     product = product
                 )
             }
 
+            // Show remaining product count
             if (!expanded && order.items.size > 2) {
-
                 Text(
                     text = "+ ${order.items.size - 2} more products",
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Medium,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
                     color = Color(0xFF7C3AED)
                 )
             }
@@ -613,83 +609,87 @@ private fun OrderCard(
             // Order total
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
 
                 Column {
-
                     Text(
                         text = "Total Amount",
                         color = Color(0xFF6B7280),
-                        fontSize = 13.sp
+                        fontSize = 14.sp
                     )
 
                     Spacer(
-                        modifier = Modifier.height(4.dp)
+                        modifier = Modifier.height(5.dp)
                     )
 
                     Text(
                         text = orderPrice(order.totalPence),
-                        fontSize = 23.sp,
+                        fontSize = 24.sp,
                         fontWeight = FontWeight.ExtraBold,
                         color = Color(0xFF7C3AED)
                     )
                 }
 
                 Text(
-                    text = "$totalQuantity items",
-                    fontSize = 14.sp,
+                    text = if (totalQuantity == 1L) {
+                        "1 item"
+                    } else {
+                        "$totalQuantity items"
+                    },
+                    fontSize = 15.sp,
                     fontWeight = FontWeight.Medium,
                     color = Color(0xFF6B7280)
                 )
             }
 
-            // Expanded delivery and payment details
+            // Display complete delivery and payment information
             if (expanded) {
-
                 OrderDeliveryDetails(
                     order = order
                 )
             }
 
+            // Expand or collapse order details
             OutlinedButton(
                 onClick = {
                     expanded = !expanded
                 },
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(48.dp),
+                    .height(50.dp),
                 shape = RoundedCornerShape(14.dp),
                 colors = ButtonDefaults.outlinedButtonColors(
                     contentColor = Color(0xFF7C3AED)
                 )
             ) {
-
                 Text(
                     text = if (expanded) {
                         "Hide Details"
                     } else {
                         "View Order Details"
                     },
-                    fontWeight = FontWeight.SemiBold
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold
                 )
             }
         }
     }
 }
 
+// Individual purchased product
 @Composable
 private fun OrderedProductRow(
     product: OrderedProduct
 ) {
-
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp)
     ) {
 
+        // Product initials
         Box(
             modifier = Modifier
                 .size(52.dp)
@@ -699,19 +699,18 @@ private fun OrderedProductRow(
                 ),
             contentAlignment = Alignment.Center
         ) {
-
             Text(
-                text = product.name.take(2).uppercase(),
+                text = product.name.take(2).uppercase(Locale.UK),
                 fontSize = 17.sp,
                 fontWeight = FontWeight.Bold,
                 color = Color(0xFF6D28D9)
             )
         }
 
+        // Product name and quantity
         Column(
             modifier = Modifier.weight(1f)
         ) {
-
             Text(
                 text = product.name,
                 fontSize = 15.sp,
@@ -720,7 +719,7 @@ private fun OrderedProductRow(
             )
 
             Spacer(
-                modifier = Modifier.height(4.dp)
+                modifier = Modifier.height(5.dp)
             )
 
             Text(
@@ -730,6 +729,7 @@ private fun OrderedProductRow(
             )
         }
 
+        // Product subtotal
         Text(
             text = orderPrice(product.subtotalPence),
             fontSize = 15.sp,
@@ -739,11 +739,11 @@ private fun OrderedProductRow(
     }
 }
 
+// Order status badge
 @Composable
 private fun OrderStatusBadge(
     status: String
 ) {
-
     val backgroundColor = when (status) {
 
         "Order Placed" -> Color(0xFFEDE9FE)
@@ -778,12 +778,11 @@ private fun OrderStatusBadge(
         color = backgroundColor,
         shape = RoundedCornerShape(12.dp)
     ) {
-
         Text(
             text = status,
             modifier = Modifier.padding(
-                horizontal = 10.dp,
-                vertical = 7.dp
+                horizontal = 12.dp,
+                vertical = 8.dp
             ),
             color = textColor,
             fontSize = 12.sp,
@@ -792,22 +791,23 @@ private fun OrderStatusBadge(
     }
 }
 
+// Expanded order delivery information
 @Composable
 private fun OrderDeliveryDetails(
     order: ShopOrder
 ) {
-
     Card(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp),
+        shape = RoundedCornerShape(18.dp),
         colors = CardDefaults.cardColors(
             containerColor = Color(0xFFF5F3FF)
         )
     ) {
-
         Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
 
             Text(
@@ -846,6 +846,7 @@ private fun OrderDeliveryDetails(
                 color = Color(0xFFDDD6FE)
             )
 
+            // Payment information
             Text(
                 text = "Payment Information",
                 fontSize = 17.sp,
@@ -880,27 +881,29 @@ private fun OrderDeliveryDetails(
     }
 }
 
+// Reusable order information row
 @Composable
 private fun OrderInformationRow(
     title: String,
     value: String
 ) {
-
     Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(10.dp)
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
     ) {
 
         Text(
             text = title,
-            modifier = Modifier.weight(0.4f),
-            fontSize = 13.sp,
+            modifier = Modifier.weight(0.38f),
+            fontSize = 14.sp,
             color = Color(0xFF6B7280)
         )
 
         Text(
-            text = value,
-            modifier = Modifier.weight(0.6f),
+            text = value.ifBlank {
+                "Not provided"
+            },
+            modifier = Modifier.weight(0.62f),
             fontSize = 14.sp,
             fontWeight = FontWeight.SemiBold,
             color = Color(0xFF172554)
@@ -908,16 +911,16 @@ private fun OrderInformationRow(
     }
 }
 
+// Empty orders screen
 @Composable
 private fun EmptyOrdersContent(
     onContinueShopping: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .padding(24.dp),
+            .padding(28.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
     ) {
@@ -931,7 +934,6 @@ private fun EmptyOrdersContent(
                 ),
             contentAlignment = Alignment.Center
         ) {
-
             Text(
                 text = "📦",
                 fontSize = 48.sp
@@ -944,7 +946,7 @@ private fun EmptyOrdersContent(
 
         Text(
             text = "No orders yet",
-            fontSize = 25.sp,
+            fontSize = 24.sp,
             fontWeight = FontWeight.Bold,
             color = Color(0xFF172554)
         )
@@ -967,10 +969,10 @@ private fun EmptyOrdersContent(
             onClick = onContinueShopping,
             shape = RoundedCornerShape(16.dp),
             colors = ButtonDefaults.buttonColors(
-                containerColor = Color(0xFF7C3AED)
+                containerColor = Color(0xFF7C3AED),
+                contentColor = Color.White
             )
         ) {
-
             Text(
                 text = "Start Shopping",
                 modifier = Modifier.padding(8.dp),
@@ -980,27 +982,28 @@ private fun EmptyOrdersContent(
     }
 }
 
-// Jetpack Compose Preview only
+// Jetpack Compose Preview with orders
 @Preview(
+    name = "My Orders",
     showBackground = true,
     showSystemUi = true
 )
 @Composable
 private fun MyOrdersScreenPreview() {
-
     ShopEaseTheme {
-
         MyOrdersContent(
             orders = listOf(
                 ShopOrder(
                     orderId = "ABC12345",
                     fullName = "Demo Customer",
+                    phone = "07700900123",
                     address = "Example Street",
                     city = "Middlesbrough",
                     postcode = "TS1 1AA",
                     paymentMethod = "Cash on Delivery",
                     status = "Order Placed",
                     totalPence = 6897L,
+                    deliveryFeePence = 0L,
                     createdAt = Timestamp.now(),
                     items = listOf(
                         OrderedProduct(
@@ -1018,9 +1021,71 @@ private fun MyOrdersScreenPreview() {
                             subtotalPence = 899L
                         )
                     )
+                ),
+                ShopOrder(
+                    orderId = "XYZ98765",
+                    fullName = "Demo Customer",
+                    phone = "07700900123",
+                    address = "Example Street",
+                    city = "Middlesbrough",
+                    postcode = "TS1 1AA",
+                    paymentMethod = "Cash on Delivery",
+                    status = "Delivered",
+                    totalPence = 2499L,
+                    deliveryFeePence = 0L,
+                    createdAt = Timestamp.now(),
+                    items = listOf(
+                        OrderedProduct(
+                            productId = "3",
+                            name = "Everyday Backpack",
+                            pricePence = 2499L,
+                            quantity = 1L,
+                            subtotalPence = 2499L
+                        )
+                    )
                 )
             ),
             isLoading = false,
+            errorMessage = null,
+            onBackClick = {},
+            onContinueShopping = {},
+            onRetry = {}
+        )
+    }
+}
+
+// Empty orders preview
+@Preview(
+    name = "Empty Orders",
+    showBackground = true,
+    showSystemUi = true
+)
+@Composable
+private fun EmptyOrdersScreenPreview() {
+    ShopEaseTheme {
+        MyOrdersContent(
+            orders = emptyList(),
+            isLoading = false,
+            errorMessage = null,
+            onBackClick = {},
+            onContinueShopping = {},
+            onRetry = {}
+        )
+    }
+}
+
+// Loading orders preview
+@Preview(
+    name = "Orders Loading",
+    showBackground = true,
+    showSystemUi = true
+)
+@Composable
+private fun OrdersLoadingPreview() {
+    ShopEaseTheme {
+        MyOrdersContent(
+            orders = emptyList(),
+            isLoading = true,
             errorMessage = null,
             onBackClick = {},
             onContinueShopping = {},
