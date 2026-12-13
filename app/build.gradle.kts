@@ -60,4 +60,15 @@ dependencies {
     implementation(libs.firebase.analytics)
     implementation(libs.firebase.auth)
     implementation(libs.firebase.firestore)
+    // Retrofit - API communication
+    implementation(libs.retrofit)
+
+// Gson - Convert JSON responses into Kotlin objects
+    implementation(libs.converter.gson)
+
+// Coil - Display product images
+    implementation(libs.coil.compose)
+
+// Coil - Load images from internet URLs
+    implementation(libs.coil.network.okhttp)
 }
