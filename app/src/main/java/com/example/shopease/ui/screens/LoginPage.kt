@@ -52,24 +52,24 @@ import com.google.firebase.auth.FirebaseAuthWeakPasswordException
 
 @Composable
 fun LoginPage(
-    onLoginSuccess: () -> Unit
+    onLoginSuccess: () -> Unit,
 ) {
     val auth = remember { FirebaseAuth.getInstance() }
     val currentOnLoginSuccess by rememberUpdatedState(onLoginSuccess)
 
-    var isSignUp by rememberSaveable { mutableStateOf(false) }
+    var isSignUp by rememberSaveable { mutableStateOf(value = false) }
     var email by rememberSaveable { mutableStateOf("") }
 
     // Passwords remain in memory rather than saved screen state.
     var password by remember { mutableStateOf("") }
     var confirmPassword by remember { mutableStateOf("") }
-    var passwordVisible by remember { mutableStateOf(false) }
+    var passwordVisible by remember { mutableStateOf(value = false) }
 
-    var isLoading by remember { mutableStateOf(false) }
+    var isLoading by remember { mutableStateOf(value = false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
 
     // Ignore results if the user has already left this screen.
-    val screenActive = remember { mutableStateOf(true) }
+    val screenActive = remember { mutableStateOf(value = true) }
 
     DisposableEffect(Unit) {
         screenActive.value = true
@@ -92,10 +92,10 @@ fun LoginPage(
             password.isEmpty() ->
                 "Please enter your password."
 
-            isSignUp && password.length < 6 ->
+            (isSignUp && password.length < 6) ->
                 "Use a password with at least 6 characters."
 
-            isSignUp && password != confirmPassword ->
+            (isSignUp && password != confirmPassword) ->
                 "The passwords do not match."
 
             else -> null
@@ -197,8 +197,8 @@ fun LoginPage(
                     .fillMaxWidth(),
                 shape = RoundedCornerShape(28.dp),
                 colors = CardDefaults.cardColors(
-                    containerColor = MaterialTheme.colorScheme.surface
-                )
+                    containerColor = MaterialTheme.colorScheme.surface,
+                ),
             ) {
                 Column(
                     modifier = Modifier.padding(24.dp),
@@ -266,7 +266,7 @@ fun LoginPage(
                                 enabled = !isLoading
                             ) {
                                 Text(
-                                    if (passwordVisible) "Hide" else "Show"
+                                    if (passwordVisible) "Hide" else "Show",
                                 )
                             }
                         },
@@ -345,7 +345,7 @@ fun LoginPage(
                             errorMessage = null
                         },
                         enabled = !isLoading,
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier.fillMaxWidth(),
                     ) {
                         Text(
                             text = if (isSignUp) {

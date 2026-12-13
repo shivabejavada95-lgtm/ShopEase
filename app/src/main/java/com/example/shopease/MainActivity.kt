@@ -43,6 +43,7 @@ import com.example.shopease.ui.screens.LoginPage
 import com.example.shopease.ui.theme.ShopEaseTheme
 import com.google.firebase.auth.FirebaseAuth
 import kotlinx.coroutines.delay
+import kotlin.time.Duration.Companion.milliseconds
 
 private object Routes {
     const val SPLASH = "splash"
@@ -57,11 +58,11 @@ class MainActivity : ComponentActivity() {
 
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(
-                android.graphics.Color.TRANSPARENT
+                android.graphics.Color.TRANSPARENT,
             ),
             navigationBarStyle = SystemBarStyle.dark(
-                android.graphics.Color.TRANSPARENT
-            )
+                android.graphics.Color.TRANSPARENT,
+            ),
         )
 
         setContent {
@@ -80,11 +81,11 @@ fun ShopEaseApp() {
     NavHost(
         navController = navController,
         startDestination = Routes.SPLASH,
-        modifier = Modifier.fillMaxSize()
+        modifier = Modifier.fillMaxSize(),
     ) {
         composable(route = Routes.SPLASH) {
             LaunchedEffect(Unit) {
-                delay(2500L)
+                delay(2500.milliseconds)
 
                 // Check whether Firebase has an existing signed-in user.
                 val destination = if (auth.currentUser != null) {
@@ -106,17 +107,15 @@ fun ShopEaseApp() {
         }
 
         composable(route = Routes.LOGIN) {
-            LoginPage(
-                onLoginSuccess = {
-                    navController.navigate(Routes.HOME) {
-                        // Back should not return to login after signing in.
-                        popUpTo(Routes.LOGIN) {
-                            inclusive = true
-                        }
-                        launchSingleTop = true
+            LoginPage {
+                navController.navigate(Routes.HOME) {
+                    // Back should not return to login after signing in.
+                    popUpTo(Routes.LOGIN) {
+                        inclusive = true
                     }
+                    launchSingleTop = true
                 }
-            )
+            }
         }
 
         composable(route = Routes.HOME) {
@@ -136,10 +135,10 @@ fun ShopEaseSplashScreen() {
                         Color(0xFF172554),
                         Color(0xFF4338CA),
                         Color(0xFF9333EA),
-                        Color(0xFFDB2777)
-                    )
-                )
-            )
+                        Color(0xFFDB2777),
+                    ),
+                ),
+            ),
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
             drawCircle(
@@ -147,8 +146,8 @@ fun ShopEaseSplashScreen() {
                 radius = size.width * 0.65f,
                 center = Offset(
                     x = size.width * 0.95f,
-                    y = size.height * 0.12f
-                )
+                    y = size.height * 0.12f,
+                ),
             )
 
             drawCircle(
@@ -156,8 +155,8 @@ fun ShopEaseSplashScreen() {
                 radius = size.width * 0.55f,
                 center = Offset(
                     x = size.width * 0.05f,
-                    y = size.height * 0.85f
-                )
+                    y = size.height * 0.85f,
+                ),
             )
         }
 
@@ -167,7 +166,7 @@ fun ShopEaseSplashScreen() {
                 .safeDrawingPadding()
                 .padding(24.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center
+            verticalArrangement = Arrangement.Center,
         ) {
             Box(
                 modifier = Modifier
@@ -179,7 +178,7 @@ fun ShopEaseSplashScreen() {
                     .border(
                         width = 1.dp,
                         color = Color.White.copy(alpha = 0.30f),
-                        shape = RoundedCornerShape(30.dp)
+                        shape = RoundedCornerShape(30.dp),
                     ),
                 contentAlignment = Alignment.Center
             ) {
