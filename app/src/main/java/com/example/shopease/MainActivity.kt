@@ -1,5 +1,6 @@
 package com.example.shopease
 
+import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -8,21 +9,12 @@ import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawingPadding
-import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
@@ -35,222 +27,184 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
+import androidx.navigation.navArgument
+import com.example.shopease.ui.screens.CartScreen
+import com.example.shopease.ui.screens.CheckoutScreen
 import com.example.shopease.ui.screens.DashboardScreen
 import com.example.shopease.ui.screens.LoginPage
+import com.example.shopease.ui.screens.MyOrdersScreen
+import com.example.shopease.ui.screens.ProductDetailsScreen
 import com.example.shopease.ui.theme.ShopEaseTheme
 import com.google.firebase.auth.FirebaseAuth
 import kotlinx.coroutines.delay
-import kotlin.time.Duration.Companion.milliseconds
 
 private object Routes {
-    const val SPLASH = "splash"
     const val LOGIN = "login"
     const val HOME = "home"
+    const val DETAILS = "product/{productId}"
+    const val CART = "cart"
+    const val CHECKOUT = "checkout"
+    const val ORDERS = "orders"
 }
 
 class MainActivity : ComponentActivity() {
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-
         enableEdgeToEdge(
-            statusBarStyle = SystemBarStyle.dark(
-                android.graphics.Color.TRANSPARENT,
-            ),
-            navigationBarStyle = SystemBarStyle.dark(
-                android.graphics.Color.TRANSPARENT,
-            ),
+            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
         )
-
-        setContent {
-            ShopEaseTheme {
-                ShopEaseApp()
-            }
-        }
+        setContent { ShopEaseTheme { ShopEaseApp() } }
     }
 }
 
 @Composable
 fun ShopEaseApp() {
-    val navController = rememberNavController()
     val auth = remember { FirebaseAuth.getInstance() }
+    var uid by remember { mutableStateOf(auth.currentUser?.uid) }
+    var splashDone by rememberSaveable { mutableStateOf(false) }
 
-    NavHost(
-        navController = navController,
-        startDestination = Routes.SPLASH,
-        modifier = Modifier.fillMaxSize(),
-    ) {
-        composable(route = Routes.SPLASH) {
-            LaunchedEffect(Unit) {
-                delay(2500.milliseconds)
+    DisposableEffect(auth) {
+        val listener = FirebaseAuth.AuthStateListener { uid = it.currentUser?.uid }
+        auth.addAuthStateListener(listener)
+        onDispose { auth.removeAuthStateListener(listener) }
+    }
 
-                // Check whether Firebase has an existing signed-in user.
-                val destination = if (auth.currentUser != null) {
-                    Routes.HOME
-                } else {
-                    Routes.LOGIN
-                }
+    if (!splashDone) {
+        LaunchedEffect(Unit) {
+            delay(2500L)
+            splashDone = true
+        }
+        ShopEaseSplashScreen()
+        return
+    }
 
-                navController.navigate(destination) {
-                    // Remove splash from navigation history.
-                    popUpTo(Routes.SPLASH) {
-                        inclusive = true
-                    }
-                    launchSingleTop = true
+    // Changing accounts replaces the navigation history, including saved form state.
+    val account = uid
+    key(account) {
+        val nav = rememberNavController()
+        if (account == null) {
+            NavHost(navController = nav, startDestination = Routes.LOGIN) {
+                composable(Routes.LOGIN) {
+                    LoginPage(onLoginSuccess = { uid = auth.currentUser?.uid })
                 }
             }
-
-            ShopEaseSplashScreen()
-        }
-
-        composable(route = Routes.LOGIN) {
-            LoginPage {
-                navController.navigate(Routes.HOME) {
-                    // Back should not return to login after signing in.
-                    popUpTo(Routes.LOGIN) {
-                        inclusive = true
-                    }
-                    launchSingleTop = true
+        } else {
+            fun open(route: String) {
+                nav.navigate(route) { launchSingleTop = true }
+            }
+            fun home() {
+                nav.popBackStack(Routes.HOME, inclusive = false)
+            }
+            NavHost(
+                navController = nav,
+                startDestination = Routes.HOME,
+                modifier = Modifier.fillMaxSize()
+            ) {
+                composable(Routes.HOME) {
+                    DashboardScreen(
+                        userId = account,
+                        onProductClick = { id -> open("product/${Uri.encode(id)}") },
+                        onCartClick = { open(Routes.CART) },
+                        onOrdersClick = { open(Routes.ORDERS) },
+                        onLogout = {
+                            auth.signOut()
+                            uid = null
+                        }
+                    )
+                }
+                composable(
+                    route = Routes.DETAILS,
+                    arguments = listOf(navArgument("productId") { type = NavType.StringType })
+                ) { entry ->
+                    ProductDetailsScreen(
+                        productId = entry.arguments?.getString("productId").orEmpty(),
+                        onBackClick = { nav.popBackStack() },
+                        onCartClick = { open(Routes.CART) }
+                    )
+                }
+                composable(Routes.CART) {
+                    CartScreen(
+                        onBackClick = { nav.popBackStack() },
+                        onCheckoutClick = { open(Routes.CHECKOUT) }
+                    )
+                }
+                composable(Routes.CHECKOUT) {
+                    CheckoutScreen(
+                        onBackClick = { nav.popBackStack() },
+                        onOrderSuccess = {
+                            nav.navigate(Routes.ORDERS) {
+                                popUpTo(Routes.HOME) { inclusive = false }
+                                launchSingleTop = true
+                            }
+                        }
+                    )
+                }
+                composable(Routes.ORDERS) {
+                    MyOrdersScreen(
+                        onBackClick = { home() },
+                        onContinueShopping = { home() }
+                    )
                 }
             }
-        }
-
-        composable(route = Routes.HOME) {
-            DashboardScreen()
         }
     }
 }
 
 @Composable
 fun ShopEaseSplashScreen() {
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(
-                brush = Brush.linearGradient(
-                    colors = listOf(
-                        Color(0xFF172554),
-                        Color(0xFF4338CA),
-                        Color(0xFF9333EA),
-                        Color(0xFFDB2777),
-                    ),
-                ),
-            ),
-    ) {
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            drawCircle(
-                color = Color.White.copy(alpha = 0.07f),
-                radius = size.width * 0.65f,
-                center = Offset(
-                    x = size.width * 0.95f,
-                    y = size.height * 0.12f,
-                ),
-            )
-
-            drawCircle(
-                color = Color.White.copy(alpha = 0.06f),
-                radius = size.width * 0.55f,
-                center = Offset(
-                    x = size.width * 0.05f,
-                    y = size.height * 0.85f,
-                ),
-            )
+    Box(Modifier.fillMaxSize().background(Brush.linearGradient(
+        listOf(Color(0xFF172554), Color(0xFF4338CA), Color(0xFF9333EA), Color(0xFFDB2777))
+    ))) {
+        Canvas(Modifier.fillMaxSize()) {
+            drawCircle(Color.White.copy(alpha = 0.07f), size.width * 0.65f,
+                Offset(size.width * 0.95f, size.height * 0.12f))
+            drawCircle(Color.White.copy(alpha = 0.06f), size.width * 0.55f,
+                Offset(size.width * 0.05f, size.height * 0.85f))
         }
-
         Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .safeDrawingPadding()
-                .padding(24.dp),
+            modifier = Modifier.fillMaxSize().safeDrawingPadding().padding(24.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center,
+            verticalArrangement = Arrangement.Center
         ) {
+            val shape = RoundedCornerShape(30.dp)
             Box(
-                modifier = Modifier
-                    .size(112.dp)
-                    .background(
-                        color = Color.White.copy(alpha = 0.14f),
-                        shape = RoundedCornerShape(30.dp)
-                    )
-                    .border(
-                        width = 1.dp,
-                        color = Color.White.copy(alpha = 0.30f),
-                        shape = RoundedCornerShape(30.dp),
-                    ),
+                modifier = Modifier.size(112.dp)
+                    .background(Color.White.copy(alpha = 0.14f), shape)
+                    .border(1.dp, Color.White.copy(alpha = 0.30f), shape),
                 contentAlignment = Alignment.Center
-            ) {
-                ShoppingBagLogo()
-            }
-
-            Spacer(modifier = Modifier.height(28.dp))
-
-            Text(
-                text = "ShopEase",
-                fontSize = 44.sp,
-                fontWeight = FontWeight.ExtraBold,
-                letterSpacing = (-1).sp,
-                color = Color.White
-            )
-
-            Spacer(modifier = Modifier.height(12.dp))
-
-            Text(
-                text = "Discover more. Shop with ease.",
-                fontSize = 16.sp,
-                color = Color.White.copy(alpha = 0.90f),
-                textAlign = TextAlign.Center
-            )
-
-            Spacer(modifier = Modifier.height(40.dp))
-
-            CircularProgressIndicator(
-                modifier = Modifier.size(28.dp),
-                color = Color.White,
-                strokeWidth = 2.dp
-            )
+            ) { ShoppingBagLogo() }
+            Spacer(Modifier.height(28.dp))
+            Text("ShopEase", fontSize = 44.sp, fontWeight = FontWeight.ExtraBold,
+                letterSpacing = (-1).sp, color = Color.White)
+            Spacer(Modifier.height(12.dp))
+            Text("Discover more. Shop with ease.", fontSize = 16.sp,
+                color = Color.White.copy(alpha = 0.90f), textAlign = TextAlign.Center)
+            Spacer(Modifier.height(40.dp))
+            CircularProgressIndicator(Modifier.size(28.dp), color = Color.White, strokeWidth = 2.dp)
         }
     }
 }
 
 @Composable
 private fun ShoppingBagLogo() {
-    Canvas(modifier = Modifier.size(64.dp)) {
-        val lineWidth = 3.dp.toPx()
-
+    Canvas(Modifier.size(64.dp)) {
+        val outline = Stroke(width = 3.dp.toPx())
         drawRoundRect(
             color = Color.White,
-            topLeft = Offset(
-                x = size.width * 0.18f,
-                y = size.height * 0.32f
-            ),
-            size = Size(
-                width = size.width * 0.64f,
-                height = size.height * 0.56f
-            ),
-            cornerRadius = CornerRadius(
-                x = 7.dp.toPx(),
-                y = 7.dp.toPx()
-            ),
-            style = Stroke(width = lineWidth)
+            topLeft = Offset(size.width * 0.18f, size.height * 0.32f),
+            size = Size(size.width * 0.64f, size.height * 0.56f),
+            cornerRadius = CornerRadius(7.dp.toPx(), 7.dp.toPx()),
+            style = outline
         )
-
         drawArc(
-            color = Color.White,
-            startAngle = 180f,
-            sweepAngle = 180f,
-            useCenter = false,
-            topLeft = Offset(
-                x = size.width * 0.34f,
-                y = size.height * 0.10f
-            ),
-            size = Size(
-                width = size.width * 0.32f,
-                height = size.height * 0.44f
-            ),
-            style = Stroke(width = lineWidth)
+            color = Color.White, startAngle = 180f, sweepAngle = 180f, useCenter = false,
+            topLeft = Offset(size.width * 0.34f, size.height * 0.10f),
+            size = Size(size.width * 0.32f, size.height * 0.44f), style = outline
         )
     }
 }

@@ -17,9 +17,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
 import com.example.shopease.ui.theme.ShopEaseTheme
-import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.MetadataChanges
@@ -34,7 +32,6 @@ private data class ShopProduct(
     val name: String = "",
     val category: String = "",
     val pricePence: Long = 0,
-    val description: String = "",
     val label: String = "",
 )
 
@@ -45,49 +42,13 @@ private fun formatPrice(pricePence: Long): String {
 }
 
 @Composable
-fun DashboardScreen() {
-
-    val auth = remember {
-        FirebaseAuth.getInstance()
-    }
-
-    var userId by remember {
-        mutableStateOf(auth.currentUser?.uid)
-    }
-
-    // Monitor the authenticated user
-    DisposableEffect(auth) {
-
-        val listener = FirebaseAuth.AuthStateListener {
-            userId = it.currentUser?.uid
-        }
-
-        auth.addAuthStateListener(listener)
-
-        onDispose {
-            auth.removeAuthStateListener(listener)
-        }
-    }
-
-    val currentUserId = userId
-
-    if (currentUserId != null) {
-        key(currentUserId) {
-            FirestoreDashboard(currentUserId)
-        }
-    } else {
-        Box(
-            modifier = Modifier.fillMaxSize(),
-            contentAlignment = Alignment.Center
-        ) {
-            Text("Please sign in to continue.")
-        }
-    }
-}
-
-@Composable
-private fun FirestoreDashboard(userId: String) {
-
+fun DashboardScreen(
+    userId: String,
+    onProductClick: (String) -> Unit,
+    onCartClick: () -> Unit,
+    onOrdersClick: () -> Unit,
+    onLogout: () -> Unit
+) {
     val db = remember {
         FirebaseFirestore.getInstance()
     }
@@ -183,8 +144,6 @@ private fun FirestoreDashboard(userId: String) {
                             name = name,
                             category = category,
                             pricePence = price,
-                            description = document.get("description")
-                                    as? String ?: "",
                             label = document.get("label")
                                     as? String ?: name.take(2)
                         )
@@ -251,37 +210,6 @@ private fun FirestoreDashboard(userId: String) {
             }
     }
 
-    // Remove product completely
-    fun removeFromCart(productId: String) {
-
-        cartRef.document(productId)
-            .delete()
-            .addOnFailureListener {
-                actionError = "Unable to remove product."
-            }
-    }
-
-    // Reduce product quantity
-    fun decreaseQuantity(productId: String) {
-
-        val currentQuantity = cart[productId] ?: return
-
-        if (currentQuantity > 1L) {
-
-            cartRef.document(productId)
-                .update(
-                    "quantity",
-                    FieldValue.increment(-1L)
-                )
-                .addOnFailureListener {
-                    actionError = "Unable to update quantity."
-                }
-
-        } else {
-            removeFromCart(productId)
-        }
-    }
-
     DashboardContent(
         products = products,
         cart = cart,
@@ -293,12 +221,10 @@ private fun FirestoreDashboard(userId: String) {
         onAddToCart = { productId ->
             addToCart(productId)
         },
-        onDecreaseQuantity = { productId ->
-            decreaseQuantity(productId)
-        },
-        onRemoveProduct = { productId ->
-            removeFromCart(productId)
-        },
+        onProductClick = onProductClick,
+        onCartClick = onCartClick,
+        onOrdersClick = onOrdersClick,
+        onLogout = onLogout,
         onRetry = {
             retryCount++
         }
@@ -340,8 +266,10 @@ private fun DashboardContent(
     cartError: String?,
     pendingChanges: Boolean,
     onAddToCart: (String) -> Unit,
-    onDecreaseQuantity: (String) -> Unit,
-    onRemoveProduct: (String) -> Unit,
+    onProductClick: (String) -> Unit,
+    onCartClick: () -> Unit,
+    onOrdersClick: () -> Unit,
+    onLogout: () -> Unit,
     onRetry: () -> Unit
 ) {
 
@@ -353,13 +281,7 @@ private fun DashboardContent(
         mutableStateOf("")
     }
 
-    var selectedProductId by rememberSaveable {
-        mutableStateOf<String?>(null)
-    }
-
-    var showCart by rememberSaveable {
-        mutableStateOf(false)
-    }
+    var confirmLogout by remember { mutableStateOf(false) }
 
     // Generate categories from Firestore products
     val categories = listOf("All") +
@@ -391,10 +313,6 @@ private fun DashboardContent(
 
     val cartCount = cart.values.sum()
 
-    val selectedProduct = products.find {
-        it.id == selectedProductId
-    }
-
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -414,9 +332,9 @@ private fun DashboardContent(
             item {
                 DashboardHeader(
                     cartCount = cartCount,
-                    onCartClick = {
-                        showCart = true
-                    }
+                    onCartClick = onCartClick,
+                    onOrdersClick = onOrdersClick,
+                    onLogout = { confirmLogout = true }
                 )
             }
 
@@ -639,7 +557,7 @@ private fun DashboardContent(
                         ProductCard(
                             product = product,
                             onProductClick = {
-                                selectedProductId = product.id
+                                onProductClick(product.id)
                             },
                             onAddClick = {
                                 onAddToCart(product.id)
@@ -660,6 +578,7 @@ private fun DashboardContent(
                         modifier = Modifier.padding(horizontal = 20.dp)
                     )
                 }
+                item { TextButton(onClick = onRetry) { Text("Retry cart") } }
             }
 
             if (pendingChanges) {
@@ -674,89 +593,19 @@ private fun DashboardContent(
         }
     }
 
-    // Product details popup
-    selectedProduct?.let { product ->
-
+    if (confirmLogout) {
         AlertDialog(
-            onDismissRequest = {
-                selectedProductId = null
-            },
-            title = {
-                Text(
-                    text = product.name,
-                    fontWeight = FontWeight.Bold
-                )
-            },
-            text = {
-
-                Column(
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-
-                    Text(
-                        text = product.category,
-                        fontWeight = FontWeight.Medium
-                    )
-
-                    Text(
-                        text = product.description.ifBlank {
-                            "No description available."
-                        }
-                    )
-
-                    Text(
-                        text = formatPrice(product.pricePence),
-                        fontSize = 24.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = Color(0xFF7C3AED)
-                    )
-                }
-            },
+            onDismissRequest = { confirmLogout = false },
+            title = { Text("Sign out of ShopEase?") },
+            text = { Text("You can sign back in to view your cart and orders.") },
             confirmButton = {
-
-                Button(
-                    onClick = {
-                        onAddToCart(product.id)
-                        selectedProductId = null
-                    },
-                    enabled = !cartLoading &&
-                            cartError == null &&
-                            (cart[product.id] ?: 0L) < 99L,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = Color(0xFF7C3AED)
-                    )
-                ) {
-                    Text("Add to cart")
-                }
+                TextButton(onClick = {
+                    confirmLogout = false
+                    onLogout()
+                }) { Text("Sign out") }
             },
             dismissButton = {
-
-                TextButton(
-                    onClick = {
-                        selectedProductId = null
-                    }
-                ) {
-                    Text("Close")
-                }
-            }
-        )
-    }
-
-    // Shopping cart popup
-    if (showCart) {
-
-        ShoppingCartDialog(
-            products = products,
-            cart = cart,
-            isLoading = cartLoading || isLoading,
-            errorMessage = cartError ?: productError,
-            pendingChanges = pendingChanges,
-            onIncrease = onAddToCart,
-            onDecrease = onDecreaseQuantity,
-            onRemove = onRemoveProduct,
-            onRetry = onRetry,
-            onClose = {
-                showCart = false
+                TextButton(onClick = { confirmLogout = false }) { Text("Cancel") }
             }
         )
     }
@@ -765,9 +614,10 @@ private fun DashboardContent(
 @Composable
 private fun DashboardHeader(
     cartCount: Long,
-    onCartClick: () -> Unit
+    onCartClick: () -> Unit,
+    onOrdersClick: () -> Unit,
+    onLogout: () -> Unit
 ) {
-
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -825,15 +675,15 @@ private fun DashboardHeader(
             color = Color.White.copy(alpha = 0.9f)
         )
 
-        Spacer(modifier = Modifier.height(24.dp))
-
-        Text(
-            text = "A little something\\nfor every day.",
-            fontSize = 26.sp,
-            lineHeight = 34.sp,
-            fontWeight = FontWeight.Bold,
-            color = Color.White
-        )
+        Spacer(Modifier.height(12.dp))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            TextButton(onClick = onOrdersClick) {
+                Text("My Orders", color = Color.White, fontWeight = FontWeight.Bold)
+            }
+            TextButton(onClick = onLogout) {
+                Text("Sign out", color = Color.White, fontWeight = FontWeight.SemiBold)
+            }
+        }
     }
 }
 
@@ -944,262 +794,6 @@ private fun ProductCard(
     }
 }
 
-@Composable
-private fun ShoppingCartDialog(
-    products: List<ShopProduct>,
-    cart: Map<String, Long>,
-    isLoading: Boolean,
-    errorMessage: String?,
-    pendingChanges: Boolean,
-    onIncrease: (String) -> Unit,
-    onDecrease: (String) -> Unit,
-    onRemove: (String) -> Unit,
-    onRetry: () -> Unit,
-    onClose: () -> Unit
-) {
-
-    val productsById = products.associateBy { it.id }
-
-    val allProductsAvailable = cart.keys.all {
-        productsById.containsKey(it)
-    }
-
-    // Calculate the shopping cart total
-    val totalPrice = cart.entries.sumOf { entry ->
-
-        val product = productsById[entry.key]
-
-        (product?.pricePence ?: 0L) * entry.value
-    }
-
-    Dialog(
-        onDismissRequest = onClose
-    ) {
-
-        Surface(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(24.dp),
-            color = Color.White
-        ) {
-
-            LazyColumn(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(max = 550.dp),
-                contentPadding = PaddingValues(20.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp)
-            ) {
-
-                item {
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-
-                        Text(
-                            text = "My Cart",
-                            modifier = Modifier.weight(1f),
-                            fontSize = 24.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = Color(0xFF172554)
-                        )
-
-                        TextButton(
-                            onClick = onClose
-                        ) {
-                            Text(
-                                text = "Close",
-                                color = Color(0xFF7C3AED)
-                            )
-                        }
-                    }
-                }
-
-                when {
-
-                    isLoading -> {
-
-                        item {
-                            CircularProgressIndicator(
-                                color = Color(0xFF7C3AED)
-                            )
-                        }
-                    }
-
-                    errorMessage != null -> {
-
-                        item {
-                            Text(
-                                text = errorMessage,
-                                color = Color.Red
-                            )
-
-                            Button(onClick = onRetry) {
-                                Text("Retry")
-                            }
-                        }
-                    }
-
-                    cart.isEmpty() -> {
-
-                        item {
-                            Text(
-                                text = "Your shopping cart is empty.",
-                                color = Color(0xFF6B7280),
-                                modifier = Modifier.padding(vertical = 20.dp)
-                            )
-                        }
-                    }
-
-                    else -> {
-
-                        items(
-                            items = cart.keys.toList(),
-                            key = { it }
-                        ) { productId ->
-
-                            val product = productsById[productId]
-
-                            val quantity = cart[productId] ?: 0L
-
-                            Card(
-                                modifier = Modifier.fillMaxWidth(),
-                                shape = RoundedCornerShape(16.dp),
-                                colors = CardDefaults.cardColors(
-                                    containerColor = Color(0xFFF5F3FF)
-                                )
-                            ) {
-
-                                Column(
-                                    modifier = Modifier.padding(14.dp)
-                                ) {
-
-                                    Text(
-                                        text = product?.name
-                                            ?: "Unavailable product",
-                                        fontWeight = FontWeight.Bold,
-                                        color = Color(0xFF172554)
-                                    )
-
-                                    if (product != null) {
-
-                                        Spacer(
-                                            modifier = Modifier.height(6.dp)
-                                        )
-
-                                        Text(
-                                            text = formatPrice(
-                                                product.pricePence * quantity
-                                            ),
-                                            color = Color(0xFF7C3AED),
-                                            fontWeight = FontWeight.Bold
-                                        )
-
-                                        Row(
-                                            verticalAlignment =
-                                                Alignment.CenterVertically
-                                        ) {
-
-                                            TextButton(
-                                                onClick = {
-                                                    onDecrease(productId)
-                                                }
-                                            ) {
-                                                Text(
-                                                    text = "−",
-                                                    fontSize = 22.sp,
-                                                    color = Color(0xFF7C3AED)
-                                                )
-                                            }
-
-                                            Text(
-                                                text = quantity.toString(),
-                                                fontWeight = FontWeight.Bold,
-                                                color = Color(0xFF172554)
-                                            )
-
-                                            TextButton(
-                                                onClick = {
-                                                    onIncrease(productId)
-                                                },
-                                                enabled = quantity < 99L
-                                            ) {
-                                                Text(
-                                                    text = "+",
-                                                    fontSize = 22.sp,
-                                                    color = Color(0xFF7C3AED)
-                                                )
-                                            }
-                                        }
-                                    }
-
-                                    TextButton(
-                                        onClick = {
-                                            onRemove(productId)
-                                        }
-                                    ) {
-
-                                        Text(
-                                            text = "Remove",
-                                            color = Color(0xFFDC2626)
-                                        )
-                                    }
-                                }
-                            }
-                        }
-
-                        item {
-
-                            if (allProductsAvailable) {
-
-                                Text(
-                                    text = "Total: ${formatPrice(totalPrice)}",
-                                    fontSize = 22.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = Color(0xFF172554)
-                                )
-
-                            } else {
-
-                                Text(
-                                    text = "Some products are unavailable. " +
-                                            "Remove them to calculate the total.",
-                                    color = Color(0xFFDC2626)
-                                )
-                            }
-                        }
-                    }
-                }
-
-                if (pendingChanges) {
-
-                    item {
-                        Text(
-                            text = "Waiting to save changes...",
-                            color = Color(0xFF6B7280)
-                        )
-                    }
-                }
-
-                item {
-
-                    Button(
-                        onClick = onClose,
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(14.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = Color(0xFF7C3AED)
-                        )
-                    ) {
-                        Text("Continue shopping")
-                    }
-                }
-            }
-        }
-    }
-}
-
 // Android Studio Jetpack Compose Preview
 // Preview uses sample data without connecting to Firebase.
 @Preview(
@@ -1218,7 +812,6 @@ private fun DashboardScreenPreview() {
                     name = "Wireless Headphones",
                     category = "Electronics",
                     pricePence = 2999,
-                    description = "High quality wireless headphones.",
                     label = "WH"
                 ),
                 ShopProduct(
@@ -1226,7 +819,6 @@ private fun DashboardScreenPreview() {
                     name = "Everyday Backpack",
                     category = "Fashion",
                     pricePence = 2499,
-                    description = "A stylish everyday backpack.",
                     label = "BP"
                 ),
                 ShopProduct(
@@ -1234,7 +826,6 @@ private fun DashboardScreenPreview() {
                     name = "Ceramic Mug",
                     category = "Home",
                     pricePence = 899,
-                    description = "A ceramic coffee mug.",
                     label = "CM"
                 ),
                 ShopProduct(
@@ -1242,7 +833,6 @@ private fun DashboardScreenPreview() {
                     name = "Smart Watch",
                     category = "Electronics",
                     pricePence = 4999,
-                    description = "A modern smart watch.",
                     label = "SW"
                 )
             ),
@@ -1253,8 +843,10 @@ private fun DashboardScreenPreview() {
             cartError = null,
             pendingChanges = false,
             onAddToCart = {},
-            onDecreaseQuantity = {},
-            onRemoveProduct = {},
+            onProductClick = {},
+            onCartClick = {},
+            onOrdersClick = {},
+            onLogout = {},
             onRetry = {}
         )
     }
