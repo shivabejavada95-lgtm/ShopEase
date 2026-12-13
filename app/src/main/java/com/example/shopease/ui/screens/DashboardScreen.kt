@@ -11,6 +11,8 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
@@ -22,24 +24,19 @@ import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.MetadataChanges
 import com.google.firebase.firestore.SetOptions
-import java.math.BigDecimal
+import coil3.compose.AsyncImage
+import com.example.shopease.model.Product
+import com.example.shopease.network.RetrofitInstance
+import kotlinx.coroutines.CancellationException
 import java.text.NumberFormat
 import java.util.Locale
 
-// Product data model
-private data class ShopProduct(
-    val id: String = "",
-    val name: String = "",
-    val category: String = "",
-    val pricePence: Long = 0,
-    val label: String = "",
-)
+// ShopEase demo prices use the API numeric value as GBP.
+private fun formatPrice(price: Double): String =
+    NumberFormat.getCurrencyInstance(Locale.UK).format(price)
 
-// Convert pence into British currency
-private fun formatPrice(pricePence: Long): String {
-    return NumberFormat.getCurrencyInstance(Locale.UK)
-        .format(BigDecimal.valueOf(pricePence, 2))
-}
+private fun String.categoryTitle(): String =
+    replace('-', ' ').replaceFirstChar { it.uppercase() }
 
 @Composable
 fun DashboardScreen(
@@ -53,11 +50,6 @@ fun DashboardScreen(
         FirebaseFirestore.getInstance()
     }
 
-    // Firestore products collection
-    val productsRef = remember {
-        db.collection("products")
-    }
-
     // Separate shopping cart for each user
     val cartRef = remember(userId) {
         db.collection("users")
@@ -66,7 +58,7 @@ fun DashboardScreen(
     }
 
     var products by remember {
-        mutableStateOf<List<ShopProduct>>(emptyList())
+        mutableStateOf<List<Product>>(emptyList())
     }
 
     var cart by remember {
@@ -101,57 +93,28 @@ fun DashboardScreen(
         mutableStateOf(false)
     }
 
-    // Fetch products from Firestore in real time
-    DisposableEffect(retryCount, userId) {
-
+    // Fetch the catalogue once per dashboard visit or explicit retry.
+    LaunchedEffect(retryCount) {
         isLoading = true
-        cartLoading = true
         productError = null
+        try {
+            products = RetrofitInstance.api.getProducts(limit = 0).products
+                .filter { it.id > 0 && it.title.isNotBlank() &&
+                        it.category.isNotBlank() && it.price.isFinite() && it.price >= 0 }
+                .distinctBy { it.id }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            productError = "Could not load products. Check your connection and try again."
+        } finally {
+            isLoading = false
+        }
+    }
+
+    var cartRetry by remember { mutableIntStateOf(0) }
+    DisposableEffect(cartRef, cartRetry) {
+        cartLoading = true
         cartError = null
-
-        val productListener =
-            productsRef.addSnapshotListener { snapshot, error ->
-
-                isLoading = false
-
-                if (error != null) {
-                    productError = "Unable to load products."
-                    return@addSnapshotListener
-                }
-
-                products = snapshot?.documents
-                    ?.mapNotNull { document ->
-
-                        val name = (document["name"] as? String)
-                            ?: return@mapNotNull null
-
-                        val category = (document["category"] as? String)
-                            ?: return@mapNotNull null
-
-                        val price = (document["pricePence"] as? Long)
-                            ?: return@mapNotNull null
-
-                        if (
-                            name.isBlank() ||
-                            category.isBlank() ||
-                            price !in 0L..100_000_000L
-                        ) {
-                            return@mapNotNull null
-                        }
-
-                        ShopProduct(
-                            id = document.id,
-                            name = name,
-                            category = category,
-                            pricePence = price,
-                            label = document.get("label")
-                                    as? String ?: name.take(2)
-                        )
-                    }
-                    ?.sortedBy { it.name }
-                    ?: emptyList()
-            }
-
         // Retrieve the user's saved shopping cart
         val cartListener =
             cartRef.addSnapshotListener(
@@ -186,7 +149,6 @@ fun DashboardScreen(
 
         // Remove listeners when leaving the screen
         onDispose {
-            productListener.remove()
             cartListener.remove()
         }
     }
@@ -225,6 +187,7 @@ fun DashboardScreen(
         onCartClick = onCartClick,
         onOrdersClick = onOrdersClick,
         onLogout = onLogout,
+        onRetryCart = { cartRetry++ },
         onRetry = {
             retryCount++
         }
@@ -258,7 +221,7 @@ fun DashboardScreen(
 
 @Composable
 private fun DashboardContent(
-    products: List<ShopProduct>,
+    products: List<Product>,
     cart: Map<String, Long>,
     isLoading: Boolean,
     cartLoading: Boolean,
@@ -270,6 +233,7 @@ private fun DashboardContent(
     onCartClick: () -> Unit,
     onOrdersClick: () -> Unit,
     onLogout: () -> Unit,
+    onRetryCart: () -> Unit,
     onRetry: () -> Unit
 ) {
 
@@ -283,7 +247,7 @@ private fun DashboardContent(
 
     var confirmLogout by remember { mutableStateOf(false) }
 
-    // Generate categories from Firestore products
+    // Generate categories from API products
     val categories = listOf("All") +
             products.map { it.category }
                 .distinct()
@@ -303,7 +267,7 @@ private fun DashboardContent(
             activeCategory == "All" ||
                     product.category == activeCategory
 
-        val matchesSearch = product.name.contains(
+        val matchesSearch = product.title.contains(
             searchQuery.trim(),
             ignoreCase = true
         )
@@ -397,7 +361,7 @@ private fun DashboardContent(
                                     selectedCategory = category
                                 },
                                 label = {
-                                    Text(category)
+                                    Text(category.categoryTitle())
                                 },
                                 colors = FilterChipDefaults.filterChipColors(
                                     containerColor = Color.White,
@@ -463,7 +427,7 @@ private fun DashboardContent(
                         text = if (activeCategory == "All") {
                             "Featured products"
                         } else {
-                            activeCategory
+                            activeCategory.categoryTitle()
                         },
                         fontSize = 20.sp,
                         fontWeight = FontWeight.Bold,
@@ -557,14 +521,14 @@ private fun DashboardContent(
                         ProductCard(
                             product = product,
                             onProductClick = {
-                                onProductClick(product.id)
+                                onProductClick(product.id.toString())
                             },
                             onAddClick = {
-                                onAddToCart(product.id)
+                                onAddToCart(product.id.toString())
                             },
                             canAdd = !cartLoading &&
                                     cartError == null &&
-                                    (cart[product.id] ?: 0L) < 99L
+                                    (cart[product.id.toString()] ?: 0L) < minOf(99, product.stock).toLong()
                         )
                     }
                 }
@@ -578,7 +542,7 @@ private fun DashboardContent(
                         modifier = Modifier.padding(horizontal = 20.dp)
                     )
                 }
-                item { TextButton(onClick = onRetry) { Text("Retry cart") } }
+                item { TextButton(onClick = onRetryCart) { Text("Retry cart") } }
             }
 
             if (pendingChanges) {
@@ -689,20 +653,14 @@ private fun DashboardHeader(
 
 @Composable
 private fun ProductCard(
-    product: ShopProduct,
+    product: Product,
     onProductClick: () -> Unit,
     onAddClick: () -> Unit,
     canAdd: Boolean
 ) {
 
-    val backgroundColor = when (product.category) {
-        "Electronics" -> Color(0xFFEDE9FE)
-        "Fashion" -> Color(0xFFFCE7F3)
-        "Home" -> Color(0xFFDBEAFE)
-        "Beauty" -> Color(0xFFFFE4E6)
-        "Sports" -> Color(0xFFDCFCE7)
-        else -> Color(0xFFE0E7FF)
-    }
+    val imageUrl = product.thumbnail.ifBlank { product.images.firstOrNull().orEmpty() }
+    var imageFailed by remember(imageUrl) { mutableStateOf(false) }
 
     Card(
         onClick = onProductClick,
@@ -728,20 +686,24 @@ private fun ProductCard(
 
             Box(
                 modifier = Modifier
-                    .size(68.dp)
+                    .size(80.dp)
                     .background(
-                        color = backgroundColor,
+                        color = Color(0xFFF3F0FF),
                         shape = RoundedCornerShape(16.dp)
                     ),
                 contentAlignment = Alignment.Center
             ) {
 
-                Text(
-                    text = product.label.take(3),
-                    fontSize = 20.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = Color(0xFF4C1D95)
-                )
+                if (imageUrl.isBlank() || imageFailed) {
+                    Text(product.title.take(2).uppercase(), color = Color(0xFF4C1D95))
+                } else {
+                    AsyncImage(
+                        model = imageUrl,
+                        contentDescription = null,
+                        modifier = Modifier.fillMaxSize().padding(4.dp),
+                        onError = { imageFailed = true }
+                    )
+                }
             }
 
             Column(
@@ -749,7 +711,7 @@ private fun ProductCard(
             ) {
 
                 Text(
-                    text = product.category,
+                    text = product.category.categoryTitle(),
                     fontSize = 12.sp,
                     color = Color(0xFF6B7280)
                 )
@@ -757,7 +719,7 @@ private fun ProductCard(
                 Spacer(modifier = Modifier.height(4.dp))
 
                 Text(
-                    text = product.name,
+                    text = product.title,
                     fontSize = 16.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = Color(0xFF172554)
@@ -766,7 +728,14 @@ private fun ProductCard(
                 Spacer(modifier = Modifier.height(6.dp))
 
                 Text(
-                    text = formatPrice(product.pricePence),
+                    text = "★ ${String.format(Locale.UK, "%.1f", product.rating)}  •  " +
+                            if (product.stock > 0) "${product.stock} in stock" else "Out of stock",
+                    fontSize = 12.sp,
+                    color = if (product.stock > 0) Color(0xFF475569) else Color(0xFFB91C1C)
+                )
+
+                Text(
+                    text = formatPrice(product.price),
                     fontSize = 17.sp,
                     fontWeight = FontWeight.Bold,
                     color = Color(0xFF7C3AED)
@@ -778,7 +747,9 @@ private fun ProductCard(
                 enabled = canAdd,
                 shape = RoundedCornerShape(12.dp),
                 contentPadding = PaddingValues(0.dp),
-                modifier = Modifier.size(48.dp),
+                modifier = Modifier.size(48.dp).semantics {
+                    contentDescription = "Add ${product.title} to cart"
+                },
                 colors = ButtonDefaults.buttonColors(
                     containerColor = Color(0xFF7C3AED)
                 )
@@ -807,34 +778,10 @@ private fun DashboardScreenPreview() {
 
         DashboardContent(
             products = listOf(
-                ShopProduct(
-                    id = "1",
-                    name = "Wireless Headphones",
-                    category = "Electronics",
-                    pricePence = 2999,
-                    label = "WH"
-                ),
-                ShopProduct(
-                    id = "2",
-                    name = "Everyday Backpack",
-                    category = "Fashion",
-                    pricePence = 2499,
-                    label = "BP"
-                ),
-                ShopProduct(
-                    id = "3",
-                    name = "Ceramic Mug",
-                    category = "Home",
-                    pricePence = 899,
-                    label = "CM"
-                ),
-                ShopProduct(
-                    id = "4",
-                    name = "Smart Watch",
-                    category = "Electronics",
-                    pricePence = 4999,
-                    label = "SW"
-                )
+                Product(id = 1, title = "Wireless Headphones", category = "electronics",
+                    price = 29.99, rating = 4.6, stock = 12),
+                Product(id = 2, title = "Everyday Backpack", category = "fashion",
+                    price = 24.99, rating = 4.2, stock = 0)
             ),
             cart = mapOf("1" to 2L),
             isLoading = false,
@@ -847,6 +794,7 @@ private fun DashboardScreenPreview() {
             onCartClick = {},
             onOrdersClick = {},
             onLogout = {},
+            onRetryCart = {},
             onRetry = {}
         )
     }
