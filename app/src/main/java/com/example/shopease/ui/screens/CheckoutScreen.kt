@@ -14,26 +14,38 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import coil3.compose.AsyncImage
+import com.example.shopease.network.RetrofitInstance
 import com.example.shopease.ui.theme.ShopEaseTheme
+import com.google.android.gms.tasks.Task
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.Source
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import java.math.BigDecimal
+import java.math.RoundingMode
 import java.text.NumberFormat
 import java.util.Locale
 import java.util.UUID
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 // Checkout product data model
 private data class CheckoutItem(
     val productId: String,
     val name: String,
     val pricePence: Long,
-    val quantity: Long
+    val quantity: Long,
+    val imageUrl: String = "",
+    val stock: Int = 0
 )
 
 // Delivery information data model
@@ -45,21 +57,49 @@ private data class DeliveryDetails(
     val postcode: String
 )
 
+// Order transaction results
+private enum class CheckoutResult {
+    SUCCESS,
+    CART_CHANGED
+}
+
 // Convert pence into British currency
 private fun checkoutPrice(pricePence: Long): String {
     return NumberFormat.getCurrencyInstance(Locale.UK)
         .format(BigDecimal.valueOf(pricePence, 2))
 }
 
+// Wait for Firebase tasks using Kotlin coroutines
+private suspend fun <T> Task<T>.awaitCheckoutTask(): T =
+    suspendCancellableCoroutine { continuation ->
+
+        addOnSuccessListener { result ->
+            if (continuation.isActive) {
+                continuation.resume(result)
+            }
+        }
+
+        addOnFailureListener { exception ->
+            if (continuation.isActive) {
+                continuation.resumeWithException(exception)
+            }
+        }
+
+        addOnCanceledListener {
+            continuation.cancel()
+        }
+    }
+
 // Main checkout screen
-// Authenticated user ID is received from MainActivity
 @Composable
 fun CheckoutScreen(
     userId: String,
     onBackClick: () -> Unit,
     onOrderSuccess: () -> Unit
 ) {
-    if (userId.isBlank()) {
+    // Validate authenticated user
+    if (userId.isBlank() || userId.contains("/")) {
+
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -95,7 +135,7 @@ fun CheckoutScreen(
     }
 }
 
-// Firebase Firestore checkout functionality
+// Retrofit and Firebase checkout functionality
 @Composable
 private fun FirestoreCheckout(
     userId: String,
@@ -106,23 +146,30 @@ private fun FirestoreCheckout(
         FirebaseFirestore.getInstance()
     }
 
-    // Current user document
+    val scope = rememberCoroutineScope()
+
+    // Current authenticated user's document
     val userRef = remember(userId) {
         db.collection("users")
             .document(userId)
     }
 
-    // Current user's shopping cart
+    // Shopping cart collection
     val cartRef = remember(userId) {
         userRef.collection("cart")
     }
 
-    // Products collection
-    val productsRef = remember {
-        db.collection("products")
+    // Generate a unique order ID
+    val orderId = rememberSaveable(userId) {
+        UUID.randomUUID().toString()
     }
 
-    // Checkout products
+    // Current order reference
+    val orderRef = remember(userId, orderId) {
+        userRef.collection("orders")
+            .document(orderId)
+    }
+
     var checkoutItems by remember {
         mutableStateOf<List<CheckoutItem>>(emptyList())
     }
@@ -148,15 +195,10 @@ private fun FirestoreCheckout(
     }
 
     var retryCount by remember {
-        mutableStateOf(0)
+        mutableIntStateOf(0)
     }
 
-    // Generate a unique order ID
-    val orderId = rememberSaveable(userId) {
-        UUID.randomUUID().toString()
-    }
-
-    // Prevent navigation while submitting an order
+    // Prevent back navigation during order submission
     BackHandler(
         enabled = isPlacingOrder || orderSuccess
     ) {
@@ -165,125 +207,155 @@ private fun FirestoreCheckout(
         }
     }
 
-    // Load shopping cart and product details from Firestore
-    DisposableEffect(userId, retryCount, orderSuccess) {
+    // Retrieve Firebase quantities and Retrofit products
+    suspend fun loadCheckoutItems(): List<CheckoutItem> {
 
-        var active = true
+        // Retrieve latest shopping cart from Firebase
+        val cartSnapshot = cartRef
+            .get(Source.SERVER)
+            .awaitCheckoutTask()
 
-        if (!orderSuccess) {
-
-            isLoading = true
-            errorMessage = null
-            checkoutItems = emptyList()
-
-            cartRef.get(Source.SERVER)
-                .addOnSuccessListener { cartSnapshot ->
-
-                    if (!active) {
-                        return@addOnSuccessListener
-                    }
-
-                    if (cartSnapshot.isEmpty) {
-
-                        checkoutItems = emptyList()
-                        isLoading = false
-
-                    } else {
-
-                        productsRef.get(Source.SERVER)
-                            .addOnSuccessListener productSuccess@{ productSnapshot ->
-
-                                if (!active) {
-                                    return@productSuccess
-                                }
-
-                                val products = productSnapshot.documents
-                                    .associateBy { it.id }
-
-                                val items = cartSnapshot.documents
-                                    .mapNotNull { cartDocument ->
-
-                                        val product =
-                                            products[cartDocument.id]
-                                                ?: return@mapNotNull null
-
-                                        val quantity =
-                                            cartDocument.get("quantity") as? Long
-                                                ?: return@mapNotNull null
-
-                                        val price =
-                                            product.get("pricePence") as? Long
-                                                ?: return@mapNotNull null
-
-                                        val name =
-                                            product.get("name") as? String
-                                                ?: return@mapNotNull null
-
-                                        val available =
-                                            product.get("available") as? Boolean
-                                                ?: true
-
-                                        if (
-                                            quantity !in 1L..99L ||
-                                            price !in 0L..100_000_000L ||
-                                            name.isBlank() ||
-                                            !available
-                                        ) {
-                                            return@mapNotNull null
-                                        }
-
-                                        CheckoutItem(
-                                            productId = cartDocument.id,
-                                            name = name,
-                                            pricePence = price,
-                                            quantity = quantity
-                                        )
-                                    }
-
-                                if (items.size != cartSnapshot.size()) {
-
-                                    errorMessage =
-                                        "Some products are unavailable. " +
-                                                "Please check your cart."
-
-                                } else {
-
-                                    checkoutItems = items.sortedBy {
-                                        it.name
-                                    }
-                                }
-
-                                isLoading = false
-                            }
-                            .addOnFailureListener {
-                                if (active) {
-                                    isLoading = false
-
-                                    errorMessage =
-                                        "Unable to retrieve product details."
-                                }
-                            }
-                    }
-                }
-                .addOnFailureListener {
-                    if (active) {
-                        isLoading = false
-
-                        errorMessage =
-                            "Unable to load your shopping cart. " +
-                                    "Please check your internet connection."
-                    }
-                }
-        } else {
-            isLoading = false
+        if (cartSnapshot.isEmpty) {
+            return emptyList()
         }
 
-        onDispose {
-            active = false
+        // Retrieve product information using Retrofit
+        val response = RetrofitInstance.api.getProducts(
+            limit = 0
+        )
+
+        val apiProducts = response.products
+            .filter {
+                it.id > 0 &&
+                        it.title.isNotBlank() &&
+                        it.price.isFinite() &&
+                        it.price >= 0 &&
+                        it.price <= 1_000_000
+            }
+            .distinctBy {
+                it.id
+            }
+            .associateBy {
+                it.id.toString()
+            }
+
+        // Combine Firebase quantities with API products
+        val items = cartSnapshot.documents.map { cartDocument ->
+
+            val productId = cartDocument.id
+
+            val quantity = cartDocument.get("quantity") as? Long
+                ?: throw IllegalStateException(
+                    "Invalid shopping cart quantity."
+                )
+
+            val product = apiProducts[productId]
+                ?: throw IllegalStateException(
+                    "A product is no longer available. " +
+                            "Please review your shopping cart."
+                )
+
+            // Validate product quantities
+            if (quantity !in 1L..99L) {
+                throw IllegalStateException(
+                    "Invalid product quantity."
+                )
+            }
+
+            // Validate API stock
+            if (
+                product.stock <= 0 ||
+                quantity > product.stock.toLong()
+            ) {
+                throw IllegalStateException(
+                    "Insufficient stock for ${product.title}. " +
+                            "Please update your shopping cart."
+                )
+            }
+
+            // Convert API price into pence
+            val pricePence = BigDecimal
+                .valueOf(product.price)
+                .movePointRight(2)
+                .setScale(0, RoundingMode.HALF_UP)
+                .longValueExact()
+
+            // Retrieve product image
+            val imageUrl = product.thumbnail.ifBlank {
+                product.images.firstOrNull().orEmpty()
+            }
+
+            CheckoutItem(
+                productId = productId,
+                name = product.title,
+                pricePence = pricePence,
+                quantity = quantity,
+                imageUrl = imageUrl,
+                stock = product.stock
+            )
+        }
+
+        return items.sortedBy {
+            it.name
         }
     }
 
-    // Save order information into Firestore
+    // Load checkout information when entering the screen
+    LaunchedEffect(userId, retryCount) {
+
+        if (orderSuccess) {
+            isLoading = false
+            return@LaunchedEffect
+        }
+
+        isLoading = true
+        errorMessage = null
+        checkoutItems = emptyList()
+
+        try {
+
+            // Recover a previously submitted order after screen recreation
+            val existingOrder = orderRef
+                .get(Source.SERVER)
+                .awaitCheckoutTask()
+
+            if (existingOrder.exists()) {
+
+                orderSuccess = true
+
+            } else {
+
+                checkoutItems = loadCheckoutItems()
+            }
+
+        } catch (cancelled: CancellationException) {
+
+            throw cancelled
+
+        } catch (exception: IllegalStateException) {
+
+            errorMessage = exception.message
+                ?: "Please review your shopping cart."
+
+        } catch (exception: Exception) {
+
+            android.util.Log.e(
+                "ShopEaseCheckout",
+                "Unable to load checkout",
+                exception
+            )
+
+            errorMessage =
+                "Unable to load checkout information. " +
+                        "Please check your internet connection."
+
+        } finally {
+
+            isLoading = false
+        }
+    }
+
+    // Place an order
     fun placeOrder(deliveryDetails: DeliveryDetails) {
 
         if (
@@ -298,123 +370,176 @@ private fun FirestoreCheckout(
         isPlacingOrder = true
         orderError = null
 
-        // Create an order document for the current user
-        val orderRef = userRef
-            .collection("orders")
-            .document(orderId)
+        val displayedItems = checkoutItems.toList()
 
-        val itemsToPurchase = checkoutItems.toList()
+        scope.launch {
 
-        // Firestore transaction saves the order and clears purchased items
-        db.runTransaction { transaction ->
+            try {
 
-            // Prevent duplicate orders
-            val existingOrder = transaction.get(orderRef)
+                // Check whether the order was already submitted
+                val existingOrder = orderRef
+                    .get(Source.SERVER)
+                    .awaitCheckoutTask()
 
-            if (existingOrder.exists()) {
-                return@runTransaction true
-            }
-
-            // Verify product prices and cart quantities
-            val verifiedItems = itemsToPurchase.map { item ->
-
-                val cartDocument = transaction.get(
-                    cartRef.document(item.productId)
-                )
-
-                val productDocument = transaction.get(
-                    productsRef.document(item.productId)
-                )
-
-                val currentQuantity =
-                    cartDocument.get("quantity") as? Long
-
-                val currentPrice =
-                    productDocument.get("pricePence") as? Long
-
-                val currentName =
-                    productDocument.get("name") as? String
-
-                val available =
-                    productDocument.get("available") as? Boolean ?: true
-
-                if (
-                    !cartDocument.exists() ||
-                    !productDocument.exists() ||
-                    currentQuantity != item.quantity ||
-                    currentPrice != item.pricePence ||
-                    currentName != item.name ||
-                    !available
-                ) {
-                    return@runTransaction false
+                if (existingOrder.exists()) {
+                    orderSuccess = true
+                    return@launch
                 }
 
-                mapOf(
-                    "productId" to item.productId,
-                    "name" to item.name,
-                    "pricePence" to item.pricePence,
-                    "quantity" to item.quantity,
-                    "subtotalPence" to item.pricePence * item.quantity
+                // Refresh API products and cart before placing order
+                val latestItems = loadCheckoutItems()
+
+                // Check whether prices or quantities have changed
+                val displayedProducts = displayedItems.associateBy {
+                    it.productId
+                }
+
+                val productsChanged =
+                    latestItems.size != displayedItems.size ||
+                            latestItems.any { latest ->
+
+                                val previous =
+                                    displayedProducts[latest.productId]
+
+                                previous == null ||
+                                        previous.pricePence != latest.pricePence ||
+                                        previous.quantity != latest.quantity ||
+                                        previous.name != latest.name
+                            }
+
+                if (productsChanged || latestItems.isEmpty()) {
+
+                    checkoutItems = latestItems
+
+                    orderError =
+                        "Your shopping cart or product prices have changed. " +
+                                "Please review your order again."
+
+                    return@launch
+                }
+
+                // Calculate final payable amount
+                val totalPence = latestItems.sumOf {
+                    it.pricePence * it.quantity
+                }
+
+                // Prepare purchased products for Firestore
+                val orderedProducts = latestItems.map { item ->
+
+                    mapOf(
+                        "productId" to item.productId,
+                        "name" to item.name,
+                        "pricePence" to item.pricePence,
+                        "quantity" to item.quantity,
+                        "subtotalPence" to
+                                item.pricePence * item.quantity,
+                        "imageUrl" to item.imageUrl
+                    )
+                }
+
+                // Prepare complete order information
+                val orderData = hashMapOf<String, Any>(
+                    "orderId" to orderId,
+                    "userId" to userId,
+                    "fullName" to deliveryDetails.fullName,
+                    "phone" to deliveryDetails.phone,
+                    "address" to deliveryDetails.address,
+                    "city" to deliveryDetails.city,
+                    "postcode" to deliveryDetails.postcode,
+                    "items" to orderedProducts,
+                    "totalPence" to totalPence,
+                    "deliveryFeePence" to 0L,
+                    "paymentMethod" to "Cash on Delivery",
+                    "status" to "Order Placed",
+                    "createdAt" to FieldValue.serverTimestamp()
                 )
-            }
 
-            // Calculate final order total
-            val totalPence = itemsToPurchase.sumOf {
-                it.pricePence * it.quantity
-            }
+                // Save order and remove purchased products atomically
+                val result = db.runTransaction { transaction ->
 
-            // Complete order information
-            val orderData = hashMapOf<String, Any>(
-                "orderId" to orderId,
-                "userId" to userId,
-                "fullName" to deliveryDetails.fullName,
-                "phone" to deliveryDetails.phone,
-                "address" to deliveryDetails.address,
-                "city" to deliveryDetails.city,
-                "postcode" to deliveryDetails.postcode,
-                "items" to verifiedItems,
-                "totalPence" to totalPence,
-                "deliveryFeePence" to 0L,
-                "paymentMethod" to "Cash on Delivery",
-                "status" to "Order Placed",
-                "createdAt" to FieldValue.serverTimestamp()
-            )
+                    // Prevent duplicate orders
+                    val orderDocument = transaction.get(orderRef)
 
-            // Save the order
-            transaction.set(
-                orderRef,
-                orderData
-            )
+                    if (orderDocument.exists()) {
+                        return@runTransaction CheckoutResult.SUCCESS
+                    }
 
-            // Remove purchased products from the shopping cart
-            itemsToPurchase.forEach { item ->
+                    // Verify all cart quantities before writing
+                    for (item in latestItems) {
 
-                transaction.delete(
-                    cartRef.document(item.productId)
+                        val cartDocument = transaction.get(
+                            cartRef.document(item.productId)
+                        )
+
+                        val currentQuantity =
+                            cartDocument.get("quantity") as? Long
+
+                        if (
+                            !cartDocument.exists() ||
+                            currentQuantity != item.quantity
+                        ) {
+                            return@runTransaction CheckoutResult.CART_CHANGED
+                        }
+                    }
+
+                    // Save order into Firebase Firestore
+                    transaction.set(
+                        orderRef,
+                        orderData
+                    )
+
+                    // Clear purchased products from shopping cart
+                    latestItems.forEach { item ->
+
+                        transaction.delete(
+                            cartRef.document(item.productId)
+                        )
+                    }
+
+                    CheckoutResult.SUCCESS
+
+                }.awaitCheckoutTask()
+
+                when (result) {
+
+                    CheckoutResult.SUCCESS -> {
+
+                        orderSuccess = true
+                    }
+
+                    CheckoutResult.CART_CHANGED -> {
+
+                        orderError =
+                            "Your shopping cart has changed. " +
+                                    "Please refresh checkout."
+                    }
+                }
+
+            } catch (cancelled: CancellationException) {
+
+                throw cancelled
+
+            } catch (exception: IllegalStateException) {
+
+                orderError = exception.message
+                    ?: "Please check your shopping cart."
+
+            } catch (exception: Exception) {
+
+                android.util.Log.e(
+                    "ShopEaseCheckout",
+                    "Unable to place order",
+                    exception
                 )
-            }
 
-            true
-
-        }.addOnSuccessListener { success ->
-
-            isPlacingOrder = false
-
-            if (success) {
-                orderSuccess = true
-            } else {
                 orderError =
-                    "Your cart or product prices have changed. " +
-                            "Please refresh checkout and review your order."
+                    "Unable to place your order. " +
+                            "Please check your connection and try again."
+
+            } finally {
+
+                isPlacingOrder = false
             }
-
-        }.addOnFailureListener {
-
-            isPlacingOrder = false
-
-            orderError =
-                "Unable to place your order. " +
-                        "Check your internet connection and Firestore permissions."
         }
     }
 
@@ -470,9 +595,7 @@ private fun FirestoreCheckout(
             },
             confirmButton = {
                 Button(
-                    onClick = {
-                        onOrderSuccess()
-                    },
+                    onClick = onOrderSuccess,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = Color(0xFF7C3AED),
                         contentColor = Color.White
@@ -539,7 +662,7 @@ private fun CheckoutContent(
     onRetry: () -> Unit,
     onPlaceOrder: (DeliveryDetails) -> Unit
 ) {
-    // Delivery form input states
+    // Delivery form states
     var fullName by rememberSaveable {
         mutableStateOf("")
     }
@@ -564,17 +687,17 @@ private fun CheckoutContent(
         mutableStateOf<String?>(null)
     }
 
-    // Calculate total products
+    // Calculate total number of products
     val totalItems = checkoutItems.sumOf {
         it.quantity
     }
 
-    // Calculate order subtotal
+    // Calculate order amount
     val subtotal = checkoutItems.sumOf {
         it.pricePence * it.quantity
     }
 
-    // Validate delivery information
+    // Validate delivery form
     fun validateAndPlaceOrder() {
 
         validationError = when {
@@ -597,7 +720,7 @@ private fun CheckoutContent(
                 "Please enter a valid postcode."
 
             checkoutItems.isEmpty() ->
-                "Your cart is empty."
+                "Your shopping cart is empty."
 
             else -> null
         }
@@ -639,20 +762,32 @@ private fun CheckoutContent(
 
                 // Loading state
                 isLoading -> {
+
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
                             .weight(1f),
                         contentAlignment = Alignment.Center
                     ) {
-                        CircularProgressIndicator(
-                            color = Color(0xFF7C3AED)
-                        )
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(16.dp)
+                        ) {
+                            CircularProgressIndicator(
+                                color = Color(0xFF7C3AED)
+                            )
+
+                            Text(
+                                text = "Loading checkout...",
+                                color = Color(0xFF6B7280)
+                            )
+                        }
                     }
                 }
 
-                // Firestore error state
+                // Error state
                 errorMessage != null -> {
+
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -661,6 +796,7 @@ private fun CheckoutContent(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.Center
                     ) {
+
                         Text(
                             text = errorMessage,
                             color = Color(0xFFDC2626),
@@ -679,11 +815,18 @@ private fun CheckoutContent(
                         ) {
                             Text("Try again")
                         }
+
+                        TextButton(
+                            onClick = onBackClick
+                        ) {
+                            Text("Return to Cart")
+                        }
                     }
                 }
 
                 // Empty shopping cart
                 checkoutItems.isEmpty() -> {
+
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -692,20 +835,11 @@ private fun CheckoutContent(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.Center
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(100.dp)
-                                .background(
-                                    color = Color(0xFFEDE9FE),
-                                    shape = RoundedCornerShape(28.dp)
-                                ),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = "🛒",
-                                fontSize = 44.sp
-                            )
-                        }
+
+                        Text(
+                            text = "🛒",
+                            fontSize = 48.sp
+                        )
 
                         Spacer(
                             modifier = Modifier.height(20.dp)
@@ -729,13 +863,14 @@ private fun CheckoutContent(
                                 containerColor = Color(0xFF7C3AED)
                             )
                         ) {
-                            Text("Return to cart")
+                            Text("Return to Cart")
                         }
                     }
                 }
 
-                // Checkout form and order details
+                // Checkout form
                 else -> {
+
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -745,7 +880,7 @@ private fun CheckoutContent(
                         verticalArrangement = Arrangement.spacedBy(20.dp)
                     ) {
 
-                        // Delivery details section
+                        // Delivery information card
                         Card(
                             modifier = Modifier.fillMaxWidth(),
                             shape = RoundedCornerShape(22.dp),
@@ -776,7 +911,7 @@ private fun CheckoutContent(
                                     color = Color(0xFF6B7280)
                                 )
 
-                                // Customer name
+                                // Full name
                                 CheckoutTextField(
                                     value = fullName,
                                     label = "Full Name",
@@ -787,7 +922,7 @@ private fun CheckoutContent(
                                     }
                                 )
 
-                                // Customer phone number
+                                // Phone number
                                 CheckoutTextField(
                                     value = phone,
                                     label = "Phone Number",
@@ -799,7 +934,7 @@ private fun CheckoutContent(
                                     }
                                 )
 
-                                // Customer delivery address
+                                // Delivery address
                                 CheckoutTextField(
                                     value = address,
                                     label = "Delivery Address",
@@ -835,7 +970,7 @@ private fun CheckoutContent(
                             }
                         }
 
-                        // Payment method section
+                        // Payment method card
                         Card(
                             modifier = Modifier.fillMaxWidth(),
                             shape = RoundedCornerShape(22.dp),
@@ -887,6 +1022,7 @@ private fun CheckoutContent(
                                     )
 
                                     Column {
+
                                         Text(
                                             text = "Cash on Delivery",
                                             fontWeight = FontWeight.SemiBold,
@@ -907,7 +1043,7 @@ private fun CheckoutContent(
                             }
                         }
 
-                        // Order summary section
+                        // Order summary card
                         Card(
                             modifier = Modifier.fillMaxWidth(),
                             shape = RoundedCornerShape(22.dp),
@@ -936,70 +1072,25 @@ private fun CheckoutContent(
                                     color = Color(0xFF172554)
                                 )
 
-                                // Display products retrieved from Firestore
+                                // Display API products
                                 checkoutItems.forEach { item ->
 
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement =
-                                            Arrangement.SpaceBetween,
-                                        verticalAlignment =
-                                            Alignment.CenterVertically
-                                    ) {
-
-                                        Column(
-                                            modifier = Modifier
-                                                .weight(1f)
-                                                .padding(end = 12.dp)
-                                        ) {
-                                            Text(
-                                                text = item.name,
-                                                fontWeight = FontWeight.SemiBold,
-                                                color = Color(0xFF172554)
-                                            )
-
-                                            Spacer(
-                                                modifier = Modifier.height(4.dp)
-                                            )
-
-                                            Text(
-                                                text = "Quantity: ${item.quantity}",
-                                                fontSize = 13.sp,
-                                                color = Color(0xFF6B7280)
-                                            )
-
-                                            Spacer(
-                                                modifier = Modifier.height(4.dp)
-                                            )
-
-                                            Text(
-                                                text = "${checkoutPrice(item.pricePence)} each",
-                                                fontSize = 13.sp,
-                                                color = Color(0xFF6B7280)
-                                            )
-                                        }
-
-                                        Text(
-                                            text = checkoutPrice(
-                                                item.pricePence * item.quantity
-                                            ),
-                                            fontWeight = FontWeight.Bold,
-                                            color = Color(0xFF7C3AED)
-                                        )
-                                    }
+                                    CheckoutProductRow(
+                                        item = item
+                                    )
 
                                     HorizontalDivider(
                                         color = Color(0xFFE5E7EB)
                                     )
                                 }
 
-                                // Subtotal
+                                // Shopping subtotal
                                 CheckoutSummaryRow(
                                     title = "Subtotal",
                                     amount = checkoutPrice(subtotal)
                                 )
 
-                                // Free delivery
+                                // Delivery charges
                                 CheckoutSummaryRow(
                                     title = "Delivery Charges",
                                     amount = "FREE"
@@ -1009,14 +1100,13 @@ private fun CheckoutContent(
                                     color = Color(0xFFE5E7EB)
                                 )
 
-                                // Final payable amount
+                                // Final order total
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement =
-                                        Arrangement.SpaceBetween,
-                                    verticalAlignment =
-                                        Alignment.CenterVertically
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
                                 ) {
+
                                     Text(
                                         text = "Total Amount",
                                         fontWeight = FontWeight.Bold,
@@ -1034,7 +1124,7 @@ private fun CheckoutContent(
                             }
                         }
 
-                        // Display form validation errors
+                        // Delivery form validation error
                         validationError?.let { message ->
 
                             Surface(
@@ -1068,6 +1158,7 @@ private fun CheckoutContent(
                                 disabledContainerColor = Color(0xFFA78BFA)
                             )
                         ) {
+
                             if (isPlacingOrder) {
 
                                 CircularProgressIndicator(
@@ -1103,6 +1194,102 @@ private fun CheckoutContent(
                 }
             }
         }
+    }
+}
+
+// Display products with actual API images
+@Composable
+private fun CheckoutProductRow(
+    item: CheckoutItem
+) {
+    var imageFailed by remember(item.imageUrl) {
+        mutableStateOf(false)
+    }
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+
+        // Product image
+        Box(
+            modifier = Modifier
+                .size(64.dp)
+                .background(
+                    color = Color(0xFFF5F3FF),
+                    shape = RoundedCornerShape(14.dp)
+                ),
+            contentAlignment = Alignment.Center
+        ) {
+
+            if (item.imageUrl.isNotBlank() && !imageFailed) {
+
+                AsyncImage(
+                    model = item.imageUrl,
+                    contentDescription = item.name,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(5.dp),
+                    contentScale = ContentScale.Fit,
+                    onError = {
+                        imageFailed = true
+                    }
+                )
+
+            } else {
+
+                Text(
+                    text = item.name.take(2).uppercase(Locale.UK),
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = Color(0xFF7C3AED)
+                )
+            }
+        }
+
+        // Product information
+        Column(
+            modifier = Modifier.weight(1f)
+        ) {
+
+            Text(
+                text = item.name,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = Color(0xFF172554)
+            )
+
+            Spacer(
+                modifier = Modifier.height(4.dp)
+            )
+
+            Text(
+                text = "Quantity: ${item.quantity}",
+                fontSize = 13.sp,
+                color = Color(0xFF6B7280)
+            )
+
+            Spacer(
+                modifier = Modifier.height(4.dp)
+            )
+
+            Text(
+                text = "${checkoutPrice(item.pricePence)} each",
+                fontSize = 13.sp,
+                color = Color(0xFF6B7280)
+            )
+        }
+
+        // Product subtotal
+        Text(
+            text = checkoutPrice(
+                item.pricePence * item.quantity
+            ),
+            fontWeight = FontWeight.Bold,
+            fontSize = 15.sp,
+            color = Color(0xFF7C3AED)
+        )
     }
 }
 
@@ -1171,7 +1358,7 @@ private fun CheckoutHeader(
     }
 }
 
-// Reusable checkout input field
+// Reusable delivery form input field
 @Composable
 private fun CheckoutTextField(
     value: String,
@@ -1219,6 +1406,7 @@ private fun CheckoutSummaryRow(
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
+
         Text(
             text = title,
             color = Color(0xFF6B7280),
@@ -1237,7 +1425,7 @@ private fun CheckoutSummaryRow(
     }
 }
 
-// Jetpack Compose Preview
+// Jetpack Compose checkout preview
 @Preview(
     name = "Checkout Screen",
     showBackground = true,
@@ -1250,21 +1438,17 @@ private fun CheckoutScreenPreview() {
             checkoutItems = listOf(
                 CheckoutItem(
                     productId = "1",
-                    name = "Wireless Headphones",
-                    pricePence = 2999L,
-                    quantity = 2L
+                    name = "Essence Mascara Lash Princess",
+                    pricePence = 999L,
+                    quantity = 2L,
+                    stock = 99
                 ),
                 CheckoutItem(
                     productId = "2",
-                    name = "Everyday Backpack",
-                    pricePence = 2499L,
-                    quantity = 1L
-                ),
-                CheckoutItem(
-                    productId = "3",
-                    name = "Ceramic Mug",
-                    pricePence = 899L,
-                    quantity = 1L
+                    name = "Eyeshadow Palette with Mirror",
+                    pricePence = 1999L,
+                    quantity = 1L,
+                    stock = 45
                 )
             ),
             isLoading = false,

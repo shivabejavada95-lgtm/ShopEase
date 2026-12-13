@@ -11,26 +11,31 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import coil3.compose.AsyncImage
+import com.example.shopease.network.RetrofitInstance
 import com.example.shopease.ui.theme.ShopEaseTheme
-import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.MetadataChanges
+import kotlinx.coroutines.CancellationException
 import java.math.BigDecimal
+import java.math.RoundingMode
 import java.text.NumberFormat
 import java.util.Locale
 
-// Shopping cart item model
+// Shopping cart product model
 private data class CartItem(
     val id: String = "",
     val name: String = "",
     val category: String = "",
     val pricePence: Long = 0L,
     val quantity: Long = 1L,
-    val label: String = "",
+    val imageUrl: String = "",
+    val stock: Int = 0,
     val available: Boolean = true
 )
 
@@ -40,15 +45,23 @@ private fun cartPrice(pricePence: Long): String {
         .format(BigDecimal.valueOf(pricePence, 2))
 }
 
-// Main cart screen
-// The authenticated user ID is received from MainActivity
+// Format category names retrieved from API
+private fun cartCategory(category: String): String {
+    return category
+        .replace("-", " ")
+        .replaceFirstChar { it.uppercase() }
+}
+
+// Main shopping cart screen
 @Composable
 fun CartScreen(
     userId: String,
     onBackClick: () -> Unit,
     onCheckoutClick: () -> Unit
 ) {
-    if (userId.isBlank()) {
+    // Validate authenticated user
+    if (userId.isBlank() || userId.contains("/")) {
+
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -84,7 +97,7 @@ fun CartScreen(
     }
 }
 
-// Firebase Firestore cart functionality
+// Retrofit product information and Firestore cart functionality
 @Composable
 private fun FirestoreCartScreen(
     userId: String,
@@ -95,24 +108,19 @@ private fun FirestoreCartScreen(
         FirebaseFirestore.getInstance()
     }
 
-    // Separate shopping cart for each user
+    // Current user's Firebase shopping cart
     val cartRef = remember(userId) {
         db.collection("users")
             .document(userId)
             .collection("cart")
     }
 
-    // Products collection
-    val productsRef = remember {
-        db.collection("products")
-    }
-
-    // Store product information
+    // Products retrieved from Retrofit API
     var products by remember {
         mutableStateOf<Map<String, CartItem>>(emptyMap())
     }
 
-    // Store cart quantities
+    // Product quantities retrieved from Firestore
     var cartQuantities by remember {
         mutableStateOf<Map<String, Long>>(emptyMap())
     }
@@ -125,7 +133,11 @@ private fun FirestoreCartScreen(
         mutableStateOf(true)
     }
 
-    var errorMessage by remember {
+    var productError by remember {
+        mutableStateOf<String?>(null)
+    }
+
+    var cartError by remember {
         mutableStateOf<String?>(null)
     }
 
@@ -137,67 +149,101 @@ private fun FirestoreCartScreen(
         mutableStateOf(false)
     }
 
-    var productsCached by remember {
-        mutableStateOf(true)
-    }
-
     var cartCached by remember {
         mutableStateOf(true)
     }
 
     var retryCount by remember {
-        mutableStateOf(0)
+        mutableIntStateOf(0)
     }
 
-    // Retrieve products and cart items in real time
-    DisposableEffect(userId, retryCount) {
+    var updatingProductId by remember {
+        mutableStateOf<String?>(null)
+    }
+
+    // Retrieve products using Retrofit
+    LaunchedEffect(retryCount) {
 
         productsLoading = true
-        cartLoading = true
-        errorMessage = null
-        productsCached = true
-        cartCached = true
+        productError = null
 
-        // Listen for product changes
-        val productListener = productsRef.addSnapshotListener(
-            MetadataChanges.INCLUDE
-        ) { snapshot, error ->
+        try {
 
-            productsLoading = false
+            val response = RetrofitInstance.api.getProducts(
+                limit = 0
+            )
 
-            if (error != null || snapshot == null) {
-                errorMessage = "Unable to load products."
-                return@addSnapshotListener
-            }
+            products = response.products
+                .filter { product ->
 
-            productsCached = snapshot.metadata.isFromCache
+                    product.id > 0 &&
+                            product.title.isNotBlank() &&
+                            product.category.isNotBlank() &&
+                            product.price.isFinite() &&
+                            product.price >= 0 &&
+                            product.price <= 1_000_000
+                }
+                .distinctBy {
+                    it.id
+                }
+                .associate { product ->
 
-            products = snapshot.documents.mapNotNull { document ->
+                    // Convert API price into pence
+                    val pricePence = BigDecimal
+                        .valueOf(product.price)
+                        .movePointRight(2)
+                        .setScale(0, RoundingMode.HALF_UP)
+                        .longValueExact()
 
-                val name = document.get("name") as? String
-                    ?: return@mapNotNull null
+                    // Retrieve product image
+                    val imageUrl = product.thumbnail.ifBlank {
+                        product.images.firstOrNull().orEmpty()
+                    }
 
-                val price = document.get("pricePence") as? Long
-                    ?: return@mapNotNull null
-
-                if (name.isBlank() || price !in 0L..100_000_000L) {
-                    return@mapNotNull null
+                    product.id.toString() to CartItem(
+                        id = product.id.toString(),
+                        name = product.title,
+                        category = cartCategory(product.category),
+                        pricePence = pricePence,
+                        imageUrl = imageUrl,
+                        stock = product.stock.coerceAtLeast(0),
+                        available = product.stock > 0
+                    )
                 }
 
-                document.id to CartItem(
-                    id = document.id,
-                    name = name,
-                    category = document.get("category") as? String ?: "",
-                    pricePence = price,
-                    label = document.get("label") as? String
-                        ?: name.take(2).uppercase(),
-                    available = document.get("available") as? Boolean
-                        ?: true
-                )
-            }.toMap()
-        }
+            if (products.isEmpty()) {
+                productError = "No products could be loaded."
+            }
 
-        // Listen for changes in the current user's cart
+        } catch (cancelled: CancellationException) {
+
+            throw cancelled
+
+        } catch (exception: Exception) {
+
+            android.util.Log.e(
+                "ShopEaseCart",
+                "Unable to retrieve API products",
+                exception
+            )
+
+            productError =
+                "Unable to load product information. " +
+                        "Please check your internet connection."
+
+        } finally {
+
+            productsLoading = false
+        }
+    }
+
+    // Retrieve shopping cart quantities from Firestore
+    DisposableEffect(userId, retryCount) {
+
+        cartLoading = true
+        cartError = null
+        cartCached = true
+
         val cartListener = cartRef.addSnapshotListener(
             MetadataChanges.INCLUDE
         ) { snapshot, error ->
@@ -205,75 +251,198 @@ private fun FirestoreCartScreen(
             cartLoading = false
 
             if (error != null || snapshot == null) {
-                errorMessage = "Unable to load your cart."
+
+                android.util.Log.e(
+                    "ShopEaseCart",
+                    "Unable to retrieve shopping cart",
+                    error
+                )
+
+                cartError = "Unable to load your shopping cart."
+
                 return@addSnapshotListener
             }
 
+            cartError = null
+
             pendingChanges = snapshot.metadata.hasPendingWrites()
+
             cartCached = snapshot.metadata.isFromCache
 
-            cartQuantities = snapshot.documents.mapNotNull { document ->
+            cartQuantities = snapshot.documents
+                .mapNotNull { document ->
 
-                val quantity = document.get("quantity") as? Long
-                    ?: return@mapNotNull null
+                    val quantity = document.get("quantity") as? Long
+                        ?: return@mapNotNull null
 
-                if (quantity in 1L..99L) {
-                    document.id to quantity
-                } else {
-                    null
+                    if (quantity in 1L..99L) {
+
+                        document.id to quantity
+
+                    } else {
+
+                        null
+                    }
                 }
-            }.toMap()
+                .toMap()
         }
 
-        // Remove Firebase listeners when leaving the screen
+        // Remove Firebase listener when leaving the screen
         onDispose {
-            productListener.remove()
             cartListener.remove()
         }
     }
 
-    // Combine product details with shopping cart quantities
-    val cartItems = cartQuantities.map { (productId, quantity) ->
+    // Combine Retrofit product information with Firebase quantities
+    val cartItems = remember(products, cartQuantities) {
 
-        val product = products[productId]
+        cartQuantities.map { (productId, quantity) ->
 
-        product?.copy(
-            quantity = quantity
-        ) ?: CartItem(
-            id = productId,
-            name = "Unavailable product",
-            quantity = quantity,
-            available = false,
-            label = "?"
-        )
-    }.sortedBy { it.name }
+            val product = products[productId]
+
+            if (product != null) {
+
+                product.copy(
+                    quantity = quantity
+                )
+
+            } else {
+
+                CartItem(
+                    id = productId,
+                    name = "Unavailable product",
+                    category = "Unavailable",
+                    quantity = quantity,
+                    stock = 0,
+                    available = false
+                )
+            }
+
+        }.sortedBy {
+            it.name
+        }
+    }
+
+    // Update shopping cart quantity using a Firestore transaction
+    fun updateQuantity(
+        productId: String,
+        change: Long
+    ) {
+        if (updatingProductId != null) {
+            return
+        }
+
+        val product = products[productId] ?: return
+
+        val itemRef = cartRef.document(productId)
+
+        updatingProductId = productId
+        operationError = null
+
+        db.runTransaction { transaction ->
+
+            val document = transaction.get(itemRef)
+
+            val currentQuantity = document.get("quantity") as? Long
+                ?: return@runTransaction false
+
+            val newQuantity = currentQuantity + change
+
+            if (newQuantity !in 1L..99L) {
+                return@runTransaction false
+            }
+
+            // Prevent increasing beyond available stock
+            if (
+                change > 0L &&
+                newQuantity > product.stock.toLong()
+            ) {
+                return@runTransaction false
+            }
+
+            transaction.update(
+                itemRef,
+                "quantity",
+                newQuantity
+            )
+
+            true
+
+        }.addOnSuccessListener { success ->
+
+            updatingProductId = null
+
+            if (!success) {
+
+                operationError =
+                    "Unable to update quantity. " +
+                            "Please check the available stock."
+            }
+
+        }.addOnFailureListener { exception ->
+
+            updatingProductId = null
+
+            android.util.Log.e(
+                "ShopEaseCart",
+                "Unable to update quantity",
+                exception
+            )
+
+            operationError =
+                "Unable to update product quantity."
+        }
+    }
 
     // Increase product quantity
     fun increaseQuantity(productId: String) {
 
         val quantity = cartQuantities[productId] ?: return
 
+        val product = products[productId] ?: return
+
         if (quantity >= 99L) {
             operationError = "Maximum quantity reached."
             return
         }
 
-        cartRef.document(productId)
-            .update(
-                "quantity",
-                FieldValue.increment(1L)
-            )
-            .addOnFailureListener {
-                operationError = "Unable to increase quantity."
-            }
+        if (quantity >= product.stock.toLong()) {
+            operationError = "Maximum available stock reached."
+            return
+        }
+
+        updateQuantity(
+            productId = productId,
+            change = 1L
+        )
     }
 
-    // Remove a product from Firestore
+    // Remove a product from the Firestore cart
     fun removeProduct(productId: String) {
+
+        if (updatingProductId != null) {
+            return
+        }
+
+        updatingProductId = productId
 
         cartRef.document(productId)
             .delete()
-            .addOnFailureListener {
+            .addOnSuccessListener {
+
+                updatingProductId = null
+
+            }
+            .addOnFailureListener { exception ->
+
+                updatingProductId = null
+
+                android.util.Log.e(
+                    "ShopEaseCart",
+                    "Unable to remove product",
+                    exception
+                )
+
                 operationError = "Unable to remove product."
             }
     }
@@ -285,27 +454,25 @@ private fun FirestoreCartScreen(
 
         if (quantity > 1L) {
 
-            cartRef.document(productId)
-                .update(
-                    "quantity",
-                    FieldValue.increment(-1L)
-                )
-                .addOnFailureListener {
-                    operationError = "Unable to decrease quantity."
-                }
+            updateQuantity(
+                productId = productId,
+                change = -1L
+            )
 
         } else {
+
             removeProduct(productId)
         }
     }
 
-    // Display shopping cart UI
+    // Display shopping cart interface
     CartContent(
         cartItems = cartItems,
         isLoading = productsLoading || cartLoading,
-        errorMessage = errorMessage,
+        errorMessage = cartError ?: productError,
         pendingChanges = pendingChanges,
-        isOffline = productsCached || cartCached,
+        isOffline = cartCached,
+        updatingProductId = updatingProductId,
         onBackClick = onBackClick,
         onCheckoutClick = onCheckoutClick,
         onIncrease = { productId ->
@@ -322,17 +489,19 @@ private fun FirestoreCartScreen(
         }
     )
 
-    // Display Firestore operation errors
+    // Display shopping cart operation errors
     operationError?.let { message ->
 
         AlertDialog(
             onDismissRequest = {
                 operationError = null
             },
+            containerColor = Color.White,
             title = {
                 Text(
                     text = "Cart update failed",
-                    fontWeight = FontWeight.Bold
+                    fontWeight = FontWeight.Bold,
+                    color = Color(0xFFDC2626)
                 )
             },
             text = {
@@ -344,7 +513,10 @@ private fun FirestoreCartScreen(
                         operationError = null
                     }
                 ) {
-                    Text("OK")
+                    Text(
+                        text = "OK",
+                        color = Color(0xFF7C3AED)
+                    )
                 }
             }
         )
@@ -359,6 +531,7 @@ private fun CartContent(
     errorMessage: String?,
     pendingChanges: Boolean,
     isOffline: Boolean,
+    updatingProductId: String?,
     onBackClick: () -> Unit,
     onCheckoutClick: () -> Unit,
     onIncrease: (String) -> Unit,
@@ -370,20 +543,23 @@ private fun CartContent(
         mutableStateOf<CartItem?>(null)
     }
 
-    // Calculate total number of items
+    // Calculate total shopping cart quantity
     val totalItems = cartItems.sumOf {
         it.quantity
     }
 
-    // Calculate total shopping price
+    // Calculate shopping cart subtotal
     val subtotal = cartItems.sumOf {
         it.pricePence * it.quantity
     }
 
-    // Check whether all products are available
+    // Check product availability and stock
     val allAvailable = cartItems.all {
-        it.available
+        it.available &&
+                it.quantity <= it.stock.toLong()
     }
+
+    val isUpdating = updatingProductId != null
 
     Box(
         modifier = Modifier
@@ -397,7 +573,7 @@ private fun CartContent(
                 .background(Color(0xFFF8F7FC))
         ) {
 
-            // Cart header
+            // Shopping cart header
             CartHeader(
                 totalItems = totalItems,
                 onBackClick = onBackClick
@@ -407,20 +583,32 @@ private fun CartContent(
 
                 // Loading state
                 isLoading -> {
+
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
                             .weight(1f),
                         contentAlignment = Alignment.Center
                     ) {
-                        CircularProgressIndicator(
-                            color = Color(0xFF7C3AED)
-                        )
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(16.dp)
+                        ) {
+                            CircularProgressIndicator(
+                                color = Color(0xFF7C3AED)
+                            )
+
+                            Text(
+                                text = "Loading your shopping cart...",
+                                color = Color(0xFF6B7280)
+                            )
+                        }
                     }
                 }
 
                 // Error state
                 errorMessage != null -> {
+
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -429,6 +617,7 @@ private fun CartContent(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.Center
                     ) {
+
                         Text(
                             text = errorMessage,
                             color = Color(0xFFDC2626),
@@ -452,6 +641,7 @@ private fun CartContent(
 
                 // Empty shopping cart
                 cartItems.isEmpty() -> {
+
                     EmptyCartContent(
                         onShopClick = onBackClick,
                         modifier = Modifier.weight(1f)
@@ -478,6 +668,7 @@ private fun CartContent(
                             )
                         }
 
+                        // Display individual cart products
                         items(
                             items = cartItems,
                             key = { it.id }
@@ -485,13 +676,19 @@ private fun CartContent(
 
                             CartProductCard(
                                 item = item,
+                                enabled = !isUpdating && !pendingChanges,
+                                isUpdating = updatingProductId == item.id,
                                 onIncrease = {
                                     onIncrease(item.id)
                                 },
                                 onDecrease = {
+
                                     if (item.quantity == 1L) {
+
                                         productToRemove = item
+
                                     } else {
+
                                         onDecrease(item.id)
                                     }
                                 },
@@ -501,7 +698,7 @@ private fun CartContent(
                             )
                         }
 
-                        // Shopping order summary
+                        // Order summary
                         item {
                             if (allAvailable) {
 
@@ -512,17 +709,25 @@ private fun CartContent(
 
                             } else {
 
-                                Text(
-                                    text = "Remove unavailable products " +
-                                            "before checkout.",
-                                    color = Color(0xFFDC2626),
-                                    fontWeight = FontWeight.Medium
-                                )
+                                Surface(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = Color(0xFFFEE2E2)
+                                ) {
+                                    Text(
+                                        text = "Please remove unavailable " +
+                                                "products or reduce quantities " +
+                                                "before checkout.",
+                                        modifier = Modifier.padding(16.dp),
+                                        color = Color(0xFFDC2626),
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                }
                             }
                         }
 
-                        // Firebase synchronisation status
-                        if (pendingChanges) {
+                        // Firebase synchronisation information
+                        if (pendingChanges || isUpdating) {
 
                             item {
                                 Text(
@@ -543,7 +748,7 @@ private fun CartContent(
                         }
                     }
 
-                    // Checkout section
+                    // Fixed bottom checkout section
                     Surface(
                         modifier = Modifier.fillMaxWidth(),
                         color = Color.White,
@@ -558,6 +763,7 @@ private fun CartContent(
                                 .fillMaxWidth()
                                 .padding(20.dp)
                         ) {
+
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -586,11 +792,13 @@ private fun CartContent(
                                 modifier = Modifier.height(16.dp)
                             )
 
+                            // Proceed to checkout
                             Button(
                                 onClick = onCheckoutClick,
                                 enabled = allAvailable &&
                                         !pendingChanges &&
                                         !isOffline &&
+                                        !isUpdating &&
                                         cartItems.isNotEmpty(),
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -598,7 +806,8 @@ private fun CartContent(
                                 shape = RoundedCornerShape(16.dp),
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = Color(0xFF7C3AED),
-                                    contentColor = Color.White
+                                    contentColor = Color.White,
+                                    disabledContainerColor = Color(0xFFA78BFA)
                                 )
                             ) {
                                 Text(
@@ -614,13 +823,14 @@ private fun CartContent(
         }
     }
 
-    // Confirmation dialog before removing a product
+    // Confirm before removing a product
     productToRemove?.let { product ->
 
         AlertDialog(
             onDismissRequest = {
                 productToRemove = null
             },
+            containerColor = Color.White,
             title = {
                 Text(
                     text = "Remove product?",
@@ -727,21 +937,18 @@ private fun CartHeader(
     }
 }
 
-// Individual shopping cart product card
+// Individual shopping cart product
 @Composable
 private fun CartProductCard(
     item: CartItem,
+    enabled: Boolean,
+    isUpdating: Boolean,
     onIncrease: () -> Unit,
     onDecrease: () -> Unit,
     onRemove: () -> Unit
 ) {
-    val backgroundColor = when (item.category) {
-        "Electronics" -> Color(0xFFEDE9FE)
-        "Fashion" -> Color(0xFFFCE7F3)
-        "Home" -> Color(0xFFDBEAFE)
-        "Beauty" -> Color(0xFFFFE4E6)
-        "Sports" -> Color(0xFFDCFCE7)
-        else -> Color(0xFFE0E7FF)
+    var imageFailed by remember(item.imageUrl) {
+        mutableStateOf(false)
     }
 
     Card(
@@ -760,33 +967,53 @@ private fun CartProductCard(
                 .padding(16.dp)
         ) {
 
-            // Product details
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(14.dp)
             ) {
 
+                // Product image from Retrofit API
                 Box(
                     modifier = Modifier
-                        .size(70.dp)
+                        .size(85.dp)
                         .background(
-                            color = backgroundColor,
+                            color = Color(0xFFF5F3FF),
                             shape = RoundedCornerShape(18.dp)
                         ),
                     contentAlignment = Alignment.Center
                 ) {
-                    Text(
-                        text = item.label.take(3),
-                        fontSize = 22.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = Color(0xFF4C1D95)
-                    )
+
+                    if (item.imageUrl.isNotBlank() && !imageFailed) {
+
+                        AsyncImage(
+                            model = item.imageUrl,
+                            contentDescription = item.name,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(6.dp),
+                            contentScale = ContentScale.Fit,
+                            onError = {
+                                imageFailed = true
+                            }
+                        )
+
+                    } else {
+
+                        Text(
+                            text = item.name.take(2).uppercase(Locale.UK),
+                            fontSize = 22.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Color(0xFF4C1D95)
+                        )
+                    }
                 }
 
+                // Product information
                 Column(
                     modifier = Modifier.weight(1f)
                 ) {
+
                     Text(
                         text = item.category,
                         fontSize = 12.sp,
@@ -817,6 +1044,16 @@ private fun CartProductCard(
                             fontWeight = FontWeight.SemiBold
                         )
 
+                        Spacer(
+                            modifier = Modifier.height(4.dp)
+                        )
+
+                        Text(
+                            text = "${item.stock} in stock",
+                            fontSize = 12.sp,
+                            color = Color(0xFF15803D)
+                        )
+
                     } else {
 
                         Text(
@@ -833,6 +1070,21 @@ private fun CartProductCard(
                 modifier = Modifier.height(14.dp)
             )
 
+            // Stock warning
+            if (item.available && item.quantity > item.stock.toLong()) {
+
+                Text(
+                    text = "Only ${item.stock} units are available. " +
+                            "Please reduce the quantity.",
+                    fontSize = 13.sp,
+                    color = Color(0xFFDC2626)
+                )
+
+                Spacer(
+                    modifier = Modifier.height(12.dp)
+                )
+            }
+
             // Quantity controls
             if (item.available) {
 
@@ -841,6 +1093,7 @@ private fun CartProductCard(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -849,6 +1102,7 @@ private fun CartProductCard(
                         // Decrease quantity
                         FilledTonalButton(
                             onClick = onDecrease,
+                            enabled = enabled,
                             modifier = Modifier.size(44.dp),
                             contentPadding = PaddingValues(0.dp),
                             shape = RoundedCornerShape(12.dp),
@@ -864,18 +1118,31 @@ private fun CartProductCard(
                             )
                         }
 
-                        // Current quantity
-                        Text(
-                            text = item.quantity.toString(),
-                            fontSize = 18.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = Color(0xFF172554)
-                        )
+                        // Display current quantity
+                        if (isUpdating) {
+
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(20.dp),
+                                color = Color(0xFF7C3AED),
+                                strokeWidth = 2.dp
+                            )
+
+                        } else {
+
+                            Text(
+                                text = item.quantity.toString(),
+                                fontSize = 18.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Color(0xFF172554)
+                            )
+                        }
 
                         // Increase quantity
                         Button(
                             onClick = onIncrease,
-                            enabled = item.quantity < 99L,
+                            enabled = enabled &&
+                                    item.quantity < 99L &&
+                                    item.quantity < item.stock.toLong(),
                             modifier = Modifier.size(44.dp),
                             contentPadding = PaddingValues(0.dp),
                             shape = RoundedCornerShape(12.dp),
@@ -892,7 +1159,7 @@ private fun CartProductCard(
                         }
                     }
 
-                    // Total product price
+                    // Product subtotal
                     Text(
                         text = cartPrice(
                             item.pricePence * item.quantity
@@ -904,9 +1171,10 @@ private fun CartProductCard(
                 }
             }
 
-            // Remove product button
+            // Remove product
             TextButton(
                 onClick = onRemove,
+                enabled = enabled,
                 contentPadding = PaddingValues(0.dp)
             ) {
                 Text(
@@ -919,7 +1187,7 @@ private fun CartProductCard(
     }
 }
 
-// Order summary card
+// Shopping cart order summary
 @Composable
 private fun OrderSummaryCard(
     subtotal: Long,
@@ -946,7 +1214,7 @@ private fun OrderSummaryCard(
                 color = Color(0xFF4C1D95)
             )
 
-            // Subtotal
+            // Shopping subtotal
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween
@@ -1082,7 +1350,7 @@ private fun EmptyCartContent(
     }
 }
 
-// Jetpack Compose Preview with products
+// Jetpack Compose shopping cart preview
 @Preview(
     name = "Shopping Cart",
     showBackground = true,
@@ -1095,33 +1363,37 @@ private fun CartScreenPreview() {
             cartItems = listOf(
                 CartItem(
                     id = "1",
-                    name = "Wireless Headphones",
-                    category = "Electronics",
-                    pricePence = 2999L,
+                    name = "Essence Mascara Lash Princess",
+                    category = "Beauty",
+                    pricePence = 999L,
                     quantity = 2L,
-                    label = "WH"
+                    stock = 99,
+                    available = true
                 ),
                 CartItem(
                     id = "2",
-                    name = "Everyday Backpack",
-                    category = "Fashion",
-                    pricePence = 2499L,
+                    name = "Eyeshadow Palette with Mirror",
+                    category = "Beauty",
+                    pricePence = 1999L,
                     quantity = 1L,
-                    label = "BP"
+                    stock = 45,
+                    available = true
                 ),
                 CartItem(
                     id = "3",
-                    name = "Ceramic Mug",
-                    category = "Home",
-                    pricePence = 899L,
+                    name = "Powder Canister",
+                    category = "Beauty",
+                    pricePence = 1499L,
                     quantity = 1L,
-                    label = "CM"
+                    stock = 30,
+                    available = true
                 )
             ),
             isLoading = false,
             errorMessage = null,
             pendingChanges = false,
             isOffline = false,
+            updatingProductId = null,
             onBackClick = {},
             onCheckoutClick = {},
             onIncrease = {},
@@ -1132,7 +1404,7 @@ private fun CartScreenPreview() {
     }
 }
 
-// Jetpack Compose Preview for empty cart
+// Empty shopping cart preview
 @Preview(
     name = "Empty Shopping Cart",
     showBackground = true,
@@ -1147,6 +1419,33 @@ private fun EmptyCartScreenPreview() {
             errorMessage = null,
             pendingChanges = false,
             isOffline = false,
+            updatingProductId = null,
+            onBackClick = {},
+            onCheckoutClick = {},
+            onIncrease = {},
+            onDecrease = {},
+            onRemove = {},
+            onRetry = {}
+        )
+    }
+}
+
+// Loading shopping cart preview
+@Preview(
+    name = "Shopping Cart Loading",
+    showBackground = true,
+    showSystemUi = true
+)
+@Composable
+private fun CartLoadingPreview() {
+    ShopEaseTheme {
+        CartContent(
+            cartItems = emptyList(),
+            isLoading = true,
+            errorMessage = null,
+            pendingChanges = false,
+            isOffline = false,
+            updatingProductId = null,
             onBackClick = {},
             onCheckoutClick = {},
             onIncrease = {},

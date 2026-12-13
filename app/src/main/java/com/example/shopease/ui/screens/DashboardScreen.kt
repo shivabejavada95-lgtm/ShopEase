@@ -104,7 +104,7 @@ fun DashboardScreen(
                 .distinctBy { it.id }
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (error: Exception) {
+        } catch (_: Exception) {
             productError = "Could not load products. Check your connection and try again."
         } finally {
             isLoading = false
